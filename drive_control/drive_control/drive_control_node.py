@@ -4,6 +4,9 @@ This node never opens a serial port. sensor_topic's Arduino communication node
 exclusively owns the device and consumes /arduino/motor_command.
 """
 
+from collections import deque
+from statistics import median
+
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import Int16, Int16MultiArray
@@ -15,16 +18,20 @@ COMMAND_RATE = 20.0
 INPUT_TIMEOUT = 0.5
 STEERING_FEEDBACK_TIMEOUT = 0.5
 MAX_DRIVE_PWM = 230
-# [소프트 스타트] 0→최대 PWM 가속과 최대 PWM→0 감속에 걸리는 시간.
-# 실제 PWM 변화량은 max_drive_pwm과 명령 주기에 맞춰 자동 계산한다.
-DRIVE_ACCEL_DURATION_SEC = 0.75
-DRIVE_DECEL_DURATION_SEC = 0.75
+DRIVE_ACCEL_PWM_PER_SEC = 300.0
+DRIVE_DECEL_PWM_PER_SEC = 400.0
 STEER_PWM = 150
 STEER_MAX_ANGLE_DEG = 45.0
 STEER_ANGLE_TOLERANCE_DEG = 1.0
-STEER_RAW_LEFT = 530
-STEER_RAW_CENTER = 455
-STEER_RAW_RIGHT = 380
+STEER_RAW_LEFT = 550  # STEER_RAW_LEFT = 530
+STEER_RAW_CENTER = 485  # STEER_RAW_CENTER = 455
+STEER_RAW_RIGHT = 420  # STEER_RAW_RIGHT = 380
+AUTO_CENTER_ON_START = True
+CENTER_CALIB_SEC = 0.5
+CENTER_CALIB_TIMEOUT_SEC = 5.0
+STEER_LEFT_OFFSET_RAW = 70
+STEER_RIGHT_OFFSET_RAW = 70
+STEER_RAW_MEDIAN_WINDOW = 5
 # Time-trial lane driving PID.
 TIMED_STEER_PID_KP = 7.5
 TIMED_STEER_PID_KI = 0.0
@@ -89,12 +96,11 @@ class DriveControlNode(Node):
             STEERING_FEEDBACK_TIMEOUT,
         )
         self.declare_parameter('max_drive_pwm', MAX_DRIVE_PWM)
-        # [소프트 스타트] 0→최대 및 최대→0 램프 시간 파라미터.
         self.declare_parameter(
-            'drive_accel_duration_sec', DRIVE_ACCEL_DURATION_SEC
+            'drive_accel_pwm_per_sec', DRIVE_ACCEL_PWM_PER_SEC
         )
         self.declare_parameter(
-            'drive_decel_duration_sec', DRIVE_DECEL_DURATION_SEC
+            'drive_decel_pwm_per_sec', DRIVE_DECEL_PWM_PER_SEC
         )
         self.declare_parameter('steer_pwm', STEER_PWM)
         self.declare_parameter('steer_max_angle_deg', STEER_MAX_ANGLE_DEG)
@@ -105,6 +111,20 @@ class DriveControlNode(Node):
         self.declare_parameter('steer_raw_left', STEER_RAW_LEFT)
         self.declare_parameter('steer_raw_center', STEER_RAW_CENTER)
         self.declare_parameter('steer_raw_right', STEER_RAW_RIGHT)
+        self.declare_parameter('auto_center_on_start', AUTO_CENTER_ON_START)
+        self.declare_parameter('center_calib_sec', CENTER_CALIB_SEC)
+        self.declare_parameter(
+            'center_calib_timeout_sec', CENTER_CALIB_TIMEOUT_SEC
+        )
+        self.declare_parameter(
+            'steer_left_offset_raw', STEER_LEFT_OFFSET_RAW
+        )
+        self.declare_parameter(
+            'steer_right_offset_raw', STEER_RIGHT_OFFSET_RAW
+        )
+        self.declare_parameter(
+            'steer_raw_median_window', STEER_RAW_MEDIAN_WINDOW
+        )
         self.declare_parameter('steer_pid_profile', STEER_PID_PROFILE)
         self.steer_pid_profile, profile_gains = steer_pid_gains(
             self.get_parameter('steer_pid_profile').value
@@ -147,11 +167,13 @@ class DriveControlNode(Node):
         self.max_drive_pwm = max(
             0, min(255, int(self.get_parameter('max_drive_pwm').value))
         )
-        self.drive_accel_duration_sec = max(
-            0.05, float(self.get_parameter('drive_accel_duration_sec').value)
+        self.drive_accel_pwm_per_sec = max(
+            0.0,
+            float(self.get_parameter('drive_accel_pwm_per_sec').value),
         )
-        self.drive_decel_duration_sec = max(
-            0.05, float(self.get_parameter('drive_decel_duration_sec').value)
+        self.drive_decel_pwm_per_sec = max(
+            0.0,
+            float(self.get_parameter('drive_decel_pwm_per_sec').value),
         )
         self.steer_pwm = max(
             0, min(255, abs(int(self.get_parameter('steer_pwm').value)))
@@ -171,6 +193,27 @@ class DriveControlNode(Node):
         )
         self.steer_raw_right = int(
             self.get_parameter('steer_raw_right').value
+        )
+        self.auto_center_on_start = bool(
+            self.get_parameter('auto_center_on_start').value
+        )
+        self.center_calib_sec = max(
+            0.0, float(self.get_parameter('center_calib_sec').value)
+        )
+        self.center_calib_timeout_sec = max(
+            self.center_calib_sec,
+            float(
+                self.get_parameter('center_calib_timeout_sec').value
+            ),
+        )
+        self.steer_left_offset_raw = max(
+            1, abs(int(self.get_parameter('steer_left_offset_raw').value))
+        )
+        self.steer_right_offset_raw = max(
+            1, abs(int(self.get_parameter('steer_right_offset_raw').value))
+        )
+        self.steer_raw_median_window = max(
+            1, int(self.get_parameter('steer_raw_median_window').value)
         )
         self.steer_pid_kp = max(
             0.0, float(self.get_parameter('steer_pid_kp').value)
@@ -221,12 +264,17 @@ class DriveControlNode(Node):
         self.last_input_time = None
         self.last_steering_feedback_time = None
         self.drive_pwm = 0
-        # [소프트 스타트] 지금 실제로 내보내는 구동 값. 목표(drive_pwm)로 곧장 점프하지
-        # 않고 매 주기마다 이 값을 조금씩 목표 쪽으로 움직여 서서히 가·감속한다.
-        self.current_drive_pwm = 0
+        self.current_drive_pwm = 0.0
         self.target_steer_angle_deg = 0.0
         self.steer_angle_deg = 0.0
         self.steer_raw_value = None
+        self.steer_raw_samples = deque(
+            maxlen=self.steer_raw_median_window
+        )
+        self.center_calibration_active = self.auto_center_on_start
+        self.center_calibration_started_at = self.get_clock().now()
+        self.center_calibration_first_feedback_at = None
+        self.center_calibration_samples = []
         self.steer_angle_velocity_deg_per_sec = 0.0
         self.pid_integral_error = 0.0
         self.last_pid_update_time = None
@@ -258,8 +306,9 @@ class DriveControlNode(Node):
             f'{self.steer_pid_kp:.2f}/{self.steer_pid_ki:.2f}/'
             f'{self.steer_pid_kd:.2f}; '
             f'drive ramp accel/decel='
-            f'{self.drive_accel_duration_sec:.2f}/'
-            f'{self.drive_decel_duration_sec:.2f} sec'
+            f'{self.drive_accel_pwm_per_sec:.1f}/'
+            f'{self.drive_decel_pwm_per_sec:.1f} PWM/s; '
+            f'auto center={self.auto_center_on_start}'
         )
 
     def motor_control_callback(self, msg):
@@ -281,7 +330,17 @@ class DriveControlNode(Node):
         if not 0 <= raw_value <= 1023:
             return
         now = self.get_clock().now()
-        next_angle = self.raw_to_steer_angle(raw_value)
+        if self.center_calibration_active:
+            self.last_steering_feedback_time = now
+            if self.center_calibration_first_feedback_at is None:
+                self.center_calibration_first_feedback_at = now
+            self.center_calibration_samples.append(raw_value)
+            self.finish_center_calibration_if_ready(now)
+            return
+
+        self.steer_raw_samples.append(raw_value)
+        filtered_raw_value = int(round(median(self.steer_raw_samples)))
+        next_angle = self.raw_to_steer_angle(filtered_raw_value)
         if self.last_steering_feedback_time is not None:
             feedback_dt = (
                 now - self.last_steering_feedback_time
@@ -304,16 +363,21 @@ class DriveControlNode(Node):
                 self.steer_angle_velocity_deg_per_sec = 0.0
         else:
             self.steer_angle_velocity_deg_per_sec = 0.0
-        self.steer_raw_value = raw_value
+        self.steer_raw_value = filtered_raw_value
         self.steer_angle_deg = next_angle
         self.last_steering_feedback_time = now
 
     def timer_callback(self):
         now = self.get_clock().now()
-        if self.is_input_stale(now):
+        if self.center_calibration_active:
+            self.finish_center_calibration_if_ready(now)
+            self.current_drive_pwm = 0.0
+            self.reset_pid_controller()
+            steer_pwm, drive_pwm = 0, 0
+        elif self.is_input_stale(now):
             self.reset_pid_controller()
             # [소프트 스타트] 컨트롤러 신호 끊김 = 비상 상황이므로 감속 없이 즉시 정지.
-            self.current_drive_pwm = 0
+            self.current_drive_pwm = 0.0
             steer_pwm, drive_pwm = 0, 0
         elif self.is_steering_feedback_stale(now):
             self.reset_pid_controller()
@@ -322,7 +386,7 @@ class DriveControlNode(Node):
                 throttle_duration_sec=1.0,
             )
             # [소프트 스타트] 조향 피드백 끊김도 비상 상황이므로 즉시 정지.
-            self.current_drive_pwm = 0
+            self.current_drive_pwm = 0.0
             steer_pwm, drive_pwm = 0, 0
         else:
             steer_pwm = self.calculate_steer_pwm(self.pid_dt(now))
@@ -331,20 +395,18 @@ class DriveControlNode(Node):
         self.publish_command(steer_pwm, drive_pwm)
 
     def ramp_drive_output(self, target):
-        # [소프트 스타트] 구동 출력을 목표값으로 곧장 보내지 않고, 매 틱 제한된 양만큼만
-        # 목표 쪽으로 움직인다. 값이 커지는 '가속'은 accel_step, 값이 작아지는 '감속·정지'는
-        # decel_step 으로 각각 속도를 제한해 급출발과 급정지를 모두 부드럽게 만든다.
-        # (컨트롤러 신호가 끊긴 '비상 정지'는 timer_callback에서 즉시 0으로 처리한다.)
         target = self.limit_drive_pwm(target)
         current = self.current_drive_pwm
-        # float 단위로 누적한 뒤 publish 시 정수로 변환하므로, max_drive_pwm이
-        # 주기 수로 나누어떨어지지 않아도 설정한 램프 시간을 정확히 맞출 수 있다.
-        accel_step = self.max_drive_pwm / (
-            self.drive_accel_duration_sec * self.command_rate_hz
-        )
-        decel_step = self.max_drive_pwm / (
-            self.drive_decel_duration_sec * self.command_rate_hz
-        )
+        if hasattr(self, 'drive_accel_pwm_per_sec'):
+            accel_rate = self.drive_accel_pwm_per_sec
+            decel_rate = self.drive_decel_pwm_per_sec
+        else:
+            # Preserve compatibility with callers that construct the controller
+            # directly using the former duration-based attributes.
+            accel_rate = self.max_drive_pwm / self.drive_accel_duration_sec
+            decel_rate = self.max_drive_pwm / self.drive_decel_duration_sec
+        accel_step = accel_rate / self.command_rate_hz
+        decel_step = decel_rate / self.command_rate_hz
 
         if current == 0:
             # 정지 상태에서 출발 → 목표 방향으로 accel_step 만큼 가속.
@@ -386,6 +448,49 @@ class DriveControlNode(Node):
 
         self.current_drive_pwm = current
         return current
+
+    def finish_center_calibration_if_ready(self, now):
+        if not self.center_calibration_active:
+            return
+
+        if self.center_calibration_first_feedback_at is not None:
+            sample_age = (
+                now - self.center_calibration_first_feedback_at
+            ).nanoseconds / 1e9
+            if sample_age >= self.center_calib_sec:
+                center = int(round(median(self.center_calibration_samples)))
+                self.steer_raw_center = center
+                self.steer_raw_left = center + self.steer_left_offset_raw
+                self.steer_raw_right = center - self.steer_right_offset_raw
+                self.complete_center_calibration(
+                    f'center={self.steer_raw_center}, '
+                    f'left/right={self.steer_raw_left}/'
+                    f'{self.steer_raw_right}, '
+                    f'samples={len(self.center_calibration_samples)}'
+                )
+                return
+
+        total_age = (
+            now - self.center_calibration_started_at
+        ).nanoseconds / 1e9
+        if (
+            self.center_calibration_first_feedback_at is None
+            and total_age >= self.center_calib_timeout_sec
+        ):
+            self.get_logger().warn(
+                'No steering feedback during startup center calibration; '
+                'using configured raw calibration'
+            )
+            self.complete_center_calibration('configured fallback')
+
+    def complete_center_calibration(self, result):
+        self.center_calibration_active = False
+        self.center_calibration_samples.clear()
+        self.steer_raw_samples.clear()
+        self.steer_angle_deg = 0.0
+        self.steer_angle_velocity_deg_per_sec = 0.0
+        self.reset_pid_controller()
+        self.get_logger().info(f'Steering center calibration complete: {result}')
 
     def pid_dt(self, now):
         nominal_dt = 1.0 / self.command_rate_hz
