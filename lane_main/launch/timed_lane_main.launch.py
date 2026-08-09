@@ -11,7 +11,7 @@ lane_main / drive_control 은 그대로다. 인식 방식만 바뀐다.
     ros2 launch lane_main timed_lane_main.launch.py \
         model_path:=/path/to/best.pt dataset_info:=/path/to/dataset_info.json
 
-    # 디버그 화면 켜기
+    # 디버그 화면 켜기(기본값은 꺼짐)
     ros2 launch lane_main timed_lane_main.launch.py debug_view:=true
 
 """
@@ -115,7 +115,7 @@ def generate_launch_description():
             description='LiDAR scan rate; fixed default is 10 Hz',
         ),
         DeclareLaunchArgument(
-            'debug_view', default_value='false',
+            'debug_view', default_value='true',
             description='OpenCV 디버그 창. 주행 중에는 끄는 게 좋다',
         ),
     ]

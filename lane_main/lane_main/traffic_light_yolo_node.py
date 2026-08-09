@@ -30,14 +30,16 @@ STATE_NO_LIGHT = 2
 CONFIDENCE_THRESHOLD = 0.7
 FRAME_INTERVAL = 1
 INPUT_SIZE = 640
-RED_CLASS_ID = 0
-GREEN_CLASS_ID = 1
-NO_LIGHT_CLASS_ID = 2
+RED_CLASS_ID = 2
+GREEN_CLASS_ID = 0
+NO_LIGHT_CLASS_ID = 1
 CUDA_DEVICE_ID = 0
+DEBUG_VIEW = True
+DEBUG_WINDOW_NAME = 'traffic_light_yolo_bbox'
 
 
 class TrafficLightYoloNode(Node):
-    """Run YOLO and publish ``[state, bbox_width_px, bbox_height_px]``."""
+    """Run YOLO, publish its state, and optionally draw the selected bbox."""
 
     def __init__(self):
         super().__init__('traffic_light_yolo_node')
@@ -52,6 +54,8 @@ class TrafficLightYoloNode(Node):
         self.declare_parameter('red_class_id', RED_CLASS_ID)
         self.declare_parameter('green_class_id', GREEN_CLASS_ID)
         self.declare_parameter('no_light_class_id', NO_LIGHT_CLASS_ID)
+        self.declare_parameter('debug_view', DEBUG_VIEW)
+        self.declare_parameter('debug_window_name', DEBUG_WINDOW_NAME)
 
         self.image_topic = str(self.get_parameter('image_topic').value)
         self.state_topic = str(self.get_parameter('state_topic').value)
@@ -70,6 +74,10 @@ class TrafficLightYoloNode(Node):
         self.green_class_id = int(self.get_parameter('green_class_id').value)
         self.no_light_class_id = int(
             self.get_parameter('no_light_class_id').value
+        )
+        self.debug_view = bool(self.get_parameter('debug_view').value)
+        self.debug_window_name = str(
+            self.get_parameter('debug_window_name').value
         )
         self.class_count = max(
             self.red_class_id,
@@ -219,14 +227,17 @@ class TrafficLightYoloNode(Node):
             return
 
         try:
-            state, confidence, bbox_size = self.infer_state(frame)
+            state, confidence, bbox = self.infer_state(frame)
         except Exception as error:
             self.get_logger().error(
                 f'Traffic-light inference failed: {error}',
                 throttle_duration_sec=2.0,
             )
-            state, confidence, bbox_size = STATE_NO_LIGHT, 0.0, (0, 0)
+            state, confidence, bbox = STATE_NO_LIGHT, 0.0, (0, 0, 0, 0)
+        bbox_size = self.bbox_size(bbox)
         self.publish_state(state, confidence, bbox_size)
+        if self.debug_view:
+            self.show_debug(frame, state, confidence, bbox)
 
     def infer_state(self, frame):
         blob = cv2.dnn.blobFromImage(
@@ -240,11 +251,11 @@ class TrafficLightYoloNode(Node):
             self.output_names, {self.input_name: blob}
         )
         if not outputs:
-            return STATE_NO_LIGHT, 0.0, (0, 0)
+            return STATE_NO_LIGHT, 0.0, (0, 0, 0, 0)
         output = outputs[0]
         predictions = self.normalize_predictions(output)
         if predictions.size == 0:
-            return STATE_NO_LIGHT, 0.0, (0, 0)
+            return STATE_NO_LIGHT, 0.0, (0, 0, 0, 0)
 
         # 일부 end-to-end ONNX export는 [x1, y1, x2, y2, score, class_id]를 낸다.
         if predictions.shape[1] == 6:
@@ -253,12 +264,12 @@ class TrafficLightYoloNode(Node):
             state, confidence, index = self.select_detection(
                 class_ids, confidences
             )
-            bbox_size = self.bbox_size_in_frame(
+            bbox = self.bbox_in_frame(
                 predictions[index, :4] if index is not None else None,
                 frame.shape,
                 xyxy=True,
             )
-            return state, confidence, bbox_size
+            return state, confidence, bbox
 
         score_start = 4
         score_end = score_start + self.class_count
@@ -270,12 +281,12 @@ class TrafficLightYoloNode(Node):
         class_ids = np.argmax(class_scores, axis=1).astype(np.int32)
         confidences = class_scores[np.arange(len(class_scores)), class_ids]
         state, confidence, index = self.select_detection(class_ids, confidences)
-        bbox_size = self.bbox_size_in_frame(
+        bbox = self.bbox_in_frame(
             predictions[index, :4] if index is not None else None,
             frame.shape,
             xyxy=False,
         )
-        return state, confidence, bbox_size
+        return state, confidence, bbox
 
     def normalize_predictions(self, output):
         predictions = np.asarray(output, dtype=np.float32)
@@ -317,30 +328,88 @@ class TrafficLightYoloNode(Node):
         )
         return state, confidence
 
-    def bbox_size_in_frame(self, box, frame_shape, *, xyxy):
-        """Convert a selected model-space box to source-frame pixel size."""
+    def bbox_in_frame(self, box, frame_shape, *, xyxy):
+        """Convert a selected model-space box to source-frame ``xyxy``."""
         if box is None:
-            return 0, 0
+            return 0, 0, 0, 0
 
         box = np.asarray(box, dtype=np.float32)
         if xyxy:
-            model_width = max(0.0, float(box[2] - box[0]))
-            model_height = max(0.0, float(box[3] - box[1]))
+            model_x1, model_y1, model_x2, model_y2 = map(float, box[:4])
         else:
-            model_width = max(0.0, float(box[2]))
-            model_height = max(0.0, float(box[3]))
+            center_x, center_y, model_width, model_height = map(
+                float, box[:4]
+            )
+            model_x1 = center_x - model_width / 2.0
+            model_y1 = center_y - model_height / 2.0
+            model_x2 = center_x + model_width / 2.0
+            model_y2 = center_y + model_height / 2.0
 
         # 일반 YOLO export는 input_size 픽셀 좌표를 사용한다. 일부 export가
         # 0~1 정규화 좌표를 내는 경우도 함께 처리한다.
         normalized = bool(np.max(np.abs(box)) <= 2.0)
         source_extent = 1.0 if normalized else float(self.input_size)
         frame_height, frame_width = frame_shape[:2]
-        width = int(round(model_width * frame_width / source_extent))
-        height = int(round(model_height * frame_height / source_extent))
+        x1 = int(round(model_x1 * frame_width / source_extent))
+        y1 = int(round(model_y1 * frame_height / source_extent))
+        x2 = int(round(model_x2 * frame_width / source_extent))
+        y2 = int(round(model_y2 * frame_height / source_extent))
         return (
-            int(np.clip(width, 0, frame_width)),
-            int(np.clip(height, 0, frame_height)),
+            int(np.clip(min(x1, x2), 0, frame_width)),
+            int(np.clip(min(y1, y2), 0, frame_height)),
+            int(np.clip(max(x1, x2), 0, frame_width)),
+            int(np.clip(max(y1, y2), 0, frame_height)),
         )
+
+    @staticmethod
+    def bbox_size(bbox):
+        x1, y1, x2, y2 = bbox
+        return max(0, x2 - x1), max(0, y2 - y1)
+
+    def bbox_size_in_frame(self, box, frame_shape, *, xyxy):
+        """Compatibility helper returning only source-frame bbox size."""
+        return self.bbox_size(
+            self.bbox_in_frame(box, frame_shape, xyxy=xyxy)
+        )
+
+    def show_debug(self, frame, state, confidence, bbox):
+        debug = frame.copy()
+        labels = {
+            STATE_RED_LIGHT: ('red_light', (0, 0, 255)),
+            STATE_GREEN_LIGHT: ('green_light', (0, 255, 0)),
+            STATE_NO_LIGHT: ('no_light', (180, 180, 180)),
+        }
+        label, color = labels.get(state, ('unknown', (0, 165, 255)))
+        x1, y1, x2, y2 = bbox
+        bbox_width, bbox_height = self.bbox_size(bbox)
+        if bbox_width > 0 and bbox_height > 0:
+            draw_x2 = min(x2, debug.shape[1] - 1)
+            draw_y2 = min(y2, debug.shape[0] - 1)
+            cv2.rectangle(debug, (x1, y1), (draw_x2, draw_y2), color, 2)
+            text_y = max(22, y1 - 8)
+            cv2.putText(
+                debug,
+                f'{label} {confidence:.2f} {bbox_width}x{bbox_height}px',
+                (x1, text_y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                color,
+                2,
+                cv2.LINE_AA,
+            )
+        else:
+            cv2.putText(
+                debug,
+                f'{label} {confidence:.2f} bbox=none',
+                (10, 28),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                color,
+                2,
+                cv2.LINE_AA,
+            )
+        cv2.imshow(self.debug_window_name, debug)
+        cv2.waitKey(1)
 
     def publish_state(self, state, confidence=0.0, bbox_size=(0, 0)):
         bbox_width, bbox_height = bbox_size
@@ -386,6 +455,11 @@ class TrafficLightYoloNode(Node):
             throttle_duration_sec=5.0,
         )
         return None
+
+    def destroy_node(self):
+        if self.debug_view:
+            cv2.destroyAllWindows()
+        return super().destroy_node()
 
 
 def main(args=None):

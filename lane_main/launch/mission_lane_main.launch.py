@@ -10,8 +10,8 @@ PIDNet 세그멘테이션 모델로 차선을 인식한다.
     ros2 launch lane_main mission_lane_main.launch.py \
         model_path:=/path/to/best.pt dataset_info:=/path/to/dataset_info.json
 
-    # 디버그 화면 끄기(기본값은 켜짐)
-    ros2 launch lane_main mission_lane_main.launch.py debug_view:=false
+    # 디버그 화면 켜기(기본값은 꺼짐)
+    ros2 launch lane_main mission_lane_main.launch.py debug_view:=true
 """
 
 import threading
@@ -135,15 +135,15 @@ def generate_launch_description():
             description='YOLO ONNX Runtime CUDA 장치 번호',
         ),
         DeclareLaunchArgument(
-            'traffic_light_red_class_id', default_value='0',
+            'traffic_light_red_class_id', default_value='2',
             description='YOLO red_light class ID',
         ),
         DeclareLaunchArgument(
-            'traffic_light_green_class_id', default_value='1',
+            'traffic_light_green_class_id', default_value='0',
             description='YOLO green_light class ID',
         ),
         DeclareLaunchArgument(
-            'traffic_light_no_light_class_id', default_value='2',
+            'traffic_light_no_light_class_id', default_value='1',
             description='YOLO no_light class ID',
         ),
         DeclareLaunchArgument('device', default_value='cuda'),
@@ -217,6 +217,7 @@ def generate_launch_description():
                     LaunchConfiguration('traffic_light_no_light_class_id'),
                     value_type=int,
                 ),
+                'debug_view': LaunchConfiguration('debug_view'),
             }],
         ),
         Node(

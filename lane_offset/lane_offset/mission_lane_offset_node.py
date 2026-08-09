@@ -131,7 +131,7 @@ SMALL_COMPACT_MIN_ELONGATION = 2.0
 # 차가 정상 위치일 때 오른쪽 실선이 있어야 할 BEV 화면 x.
 # 기존 카메라 좌표 보정값을 유지한 값이므로, BEV 적용 후에는 디버그 화면의
 # right_x를 보고 다시 조정해야 한다.
-TARGET_RIGHT_X = 540
+TARGET_RIGHT_X = 500
 # 초록 매트로 검증된 오른쪽 실선이 이 프레임 수만큼 연속으로 보일 때만
 # 중앙선 fallback 또는 차선 변경 고정 조향에서 목표 실선 제어로 복귀한다.
 RIGHT_TARGET_SOLID_STABLE_FRAMES = 2
@@ -179,8 +179,9 @@ OFFSET_SMOOTHING_ALPHA = 1.0
 # launch 파일에서 덮어쓰지 않고 이 노드의 상수로 디버그 창 여부를 결정한다.
 DEBUG_VIEW = True
 WINDOW_NAME = 'mission_lane_offset_debug'
-WHITE_MASK_WINDOW_NAME = 'mission_lane_offset_white_mask'
-GREEN_MASK_WINDOW_NAME = 'mission_lane_offset_boundary_mask'
+SOLID_MASK_WINDOW_NAME = 'mission_lane_offset_lane_solid_mask'
+DASHED_MASK_WINDOW_NAME = 'mission_lane_offset_lane_dashed_mask'
+COLOR_MASK_WINDOW_NAME = 'mission_lane_offset_boundary_color_mask'
 ################################################################
 
 
@@ -364,8 +365,16 @@ class MissionLaneOffsetNode(Node):
             self.lane_solid_class_id = self.segmenter.name_to_id.get(
                 'lane_solid'
             )
-            if self.lane_solid_class_id is None:
-                raise RuntimeError('PIDNet model has no lane_solid class')
+            self.lane_dashed_class_id = self.segmenter.name_to_id.get(
+                'lane_dashed'
+            )
+            if (
+                self.lane_solid_class_id is None
+                or self.lane_dashed_class_id is None
+            ):
+                raise RuntimeError(
+                    'PIDNet model must have lane_solid and lane_dashed classes'
+                )
             self.segmentation_palette = np.zeros((256, 3), dtype=np.uint8)
             for index, name in enumerate(self.segmenter.class_names):
                 color = CLASS_TO_COLOR.get(name)
@@ -606,14 +615,16 @@ class MissionLaneOffsetNode(Node):
 
         segmented = self.segment_colors(frame)
         bev = self.warp_to_bev(segmented)
-        white_mask = self.make_white_mask(bev)
+        label_bev = self.warp_to_bev(self.last_prediction)
+        solid_mask = self.make_lane_solid_mask(label_bev)
+        dashed_mask = self.make_lane_dashed_mask(label_bev)
         spec = self.lane_control_spec()
         boundary_mask = self.make_class_color_mask(bev, spec['color_name'])
-        self.show_mask_windows(white_mask, boundary_mask)
+        self.show_mask_windows(solid_mask, dashed_mask, boundary_mask)
 
         primary_mask, primary_x, primary_mode, primary_reason = (
             self.find_boundary_solid_line(
-                white_mask, boundary_mask, spec['side']
+                solid_mask, boundary_mask, spec['side']
             )
         )
         if primary_x is None:
@@ -648,7 +659,7 @@ class MissionLaneOffsetNode(Node):
             measured_x = None
             measure_mode = 'none'
             center_mask, center_x, center_mode, center_reason = self.find_center_line(
-                white_mask, spec['target_center_x']
+                dashed_mask, spec['target_center_x']
             )
             # 새 중앙선 후보가 점프 판정으로 버려져도, 디버그 화면에서는 왜
             # 버렸는지 확인할 수 있도록 후보 마스크는 표시한다.
@@ -782,6 +793,13 @@ class MissionLaneOffsetNode(Node):
         """Return only PIDNet's lane_solid class, excluding dashed lines."""
         mask = (
             (label_bev == self.lane_solid_class_id).astype(np.uint8) * 255
+        )
+        return self.remove_horizontal_white_bands(mask)
+
+    def make_lane_dashed_mask(self, label_bev):
+        """Return only PIDNet's lane_dashed class for center tracking."""
+        mask = (
+            (label_bev == self.lane_dashed_class_id).astype(np.uint8) * 255
         )
         return self.remove_horizontal_white_bands(mask)
 
@@ -1226,13 +1244,20 @@ class MissionLaneOffsetNode(Node):
     # ======================================================================
     # 디버그 시각화
     # ======================================================================
-    def show_mask_windows(self, white_mask, green_mask):
+    def show_mask_windows(self, solid_mask, dashed_mask, color_mask):
         if not self.debug_view:
             return
-        green_debug = np.zeros((*green_mask.shape, 3), dtype=np.uint8)
-        green_debug[green_mask > 0] = (0, 255, 0)
-        cv2.imshow(WHITE_MASK_WINDOW_NAME, cv2.cvtColor(white_mask, cv2.COLOR_GRAY2BGR))
-        cv2.imshow(GREEN_MASK_WINDOW_NAME, green_debug)
+        color_debug = np.zeros((*color_mask.shape, 3), dtype=np.uint8)
+        color_debug[color_mask > 0] = (0, 255, 0)
+        cv2.imshow(
+            SOLID_MASK_WINDOW_NAME,
+            cv2.cvtColor(solid_mask, cv2.COLOR_GRAY2BGR),
+        )
+        cv2.imshow(
+            DASHED_MASK_WINDOW_NAME,
+            cv2.cvtColor(dashed_mask, cv2.COLOR_GRAY2BGR),
+        )
+        cv2.imshow(COLOR_MASK_WINDOW_NAME, color_debug)
 
     def publish_debug(
         self, src_msg, frame, status, line_mask, measured_x, measure_mode,

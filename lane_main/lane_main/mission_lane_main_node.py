@@ -20,6 +20,7 @@ MOTOR_CONTROL_TOPIC = '/motor_control'
 ######## 최대 조향각(angle임. +-45도) 및 속도(PWM. 0~255) ########
 BASE_SPEED = 255
 MAX_STEER = 45
+INITIAL_STRAIGHT_DURATION_SEC = 1.0
 ##############################################################
 
 
@@ -30,11 +31,11 @@ MAX_STEER = 45
 DRIVING_MODE = '2lane'
 # LiDAR 각도: 후진 0도, 오른쪽 +90도, 왼쪽 -90도, 전진 +/-180도.
 # 2차선은 왼쪽(-100~-90도), 1차선은 오른쪽(+90~+100도)에서
-# 지정 거리 이내 물체가 CLOSE로 잡힌 뒤 CLEAR가 확인되면 차선을 변경한다.
-LIDAR_RIGHT_ANGLE_MIN_DEG = 90.0
-LIDAR_RIGHT_ANGLE_MAX_DEG = 100.0
-LIDAR_LEFT_ANGLE_MIN_DEG = -100.0
-LIDAR_LEFT_ANGLE_MAX_DEG = -90.0
+# 1->2와 2->1 모두 첫 CLOSE가 감지되면 즉시 변경한다.
+LIDAR_RIGHT_ANGLE_MIN_DEG = 106.0
+LIDAR_RIGHT_ANGLE_MAX_DEG = 107.0
+LIDAR_LEFT_ANGLE_MIN_DEG = -107.0
+LIDAR_LEFT_ANGLE_MAX_DEG = -106.0
 LIDAR_OVERTAKE_MAX_DISTANCE_M = 1.0
 LIDAR_OVERTAKE_CLEAR_DISTANCE_M = 1.2
 LIDAR_DETECT_CONFIRM_SCANS = 3
@@ -51,9 +52,8 @@ TRAFFIC_DEBUG_WINDOW_NAME = 'mission_lane_traffic_light'
 LIDAR_DEBUG_WINDOW_NAME = 'mission_lane_lidar_debug'
 LIDAR_DEBUG_IMAGE_SIZE = 640
 LIDAR_DEBUG_MAX_RANGE_M = 2.0
-GREEN_STRAIGHT_DURATION_SEC = 3.0
-TRAFFIC_LIGHT_STOP_BBOX_WIDTH_PX = 80
-TRAFFIC_LIGHT_STOP_BBOX_HEIGHT_PX = 80
+TRAFFIC_LIGHT_STOP_BBOX_WIDTH_PX = 250
+TRAFFIC_LIGHT_STOP_BBOX_HEIGHT_PX = 100
 
 TRAFFIC_LIGHT_RED = 0
 TRAFFIC_LIGHT_GREEN = 1
@@ -80,6 +80,9 @@ class MissionLaneMainNode(Node):
 
         self.declare_parameter('base_speed', BASE_SPEED)
         self.declare_parameter('max_steer', MAX_STEER)
+        self.declare_parameter(
+            'initial_straight_duration_sec', INITIAL_STRAIGHT_DURATION_SEC
+        )
         self.declare_parameter('driving_mode', DRIVING_MODE)
         self.declare_parameter('scan_topic', SCAN_TOPIC)
         self.declare_parameter(
@@ -121,9 +124,6 @@ class MissionLaneMainNode(Node):
             'lidar_debug_max_range_m', LIDAR_DEBUG_MAX_RANGE_M
         )
         self.declare_parameter(
-            'green_straight_duration_sec', GREEN_STRAIGHT_DURATION_SEC
-        )
-        self.declare_parameter(
             'traffic_light_stop_bbox_width_px',
             TRAFFIC_LIGHT_STOP_BBOX_WIDTH_PX,
         )
@@ -134,6 +134,10 @@ class MissionLaneMainNode(Node):
 
         self.base_speed = int(self.get_parameter('base_speed').value)
         self.max_steer = int(self.get_parameter('max_steer').value)
+        self.initial_straight_duration_sec = max(
+            0.0,
+            float(self.get_parameter('initial_straight_duration_sec').value),
+        )
         driving_mode = str(self.get_parameter('driving_mode').value).lower()
         if driving_mode not in ('1lane', '2lane'):
             self.get_logger().warn(
@@ -188,10 +192,6 @@ class MissionLaneMainNode(Node):
             self.lidar_overtake_max_distance_m,
             float(self.get_parameter('lidar_debug_max_range_m').value),
         )
-        self.green_straight_duration_sec = max(
-            0.0,
-            float(self.get_parameter('green_straight_duration_sec').value),
-        )
         self.traffic_light_stop_bbox_width_px = max(
             1,
             int(self.get_parameter('traffic_light_stop_bbox_width_px').value),
@@ -234,8 +234,8 @@ class MissionLaneMainNode(Node):
         self.traffic_light_state = TRAFFIC_LIGHT_NO_LIGHT
         self.traffic_light_bbox_size = (0, 0)
         self.red_stop_active = False
-        self.green_straight_active = False
-        self.green_straight_deadline_ns = None
+        self.initial_straight_active = self.initial_straight_duration_sec > 0.0
+        self.initial_straight_deadline_ns = None
         self.last_lane_offset = None
         self.lane_change_armed = False
         self.detect_sample_count = 0
@@ -253,13 +253,14 @@ class MissionLaneMainNode(Node):
         # lane_offset 노드가 어느 순서로 시작해도 현재 모드를 받을 수 있도록
         # 주기적으로 lane_info를 발행한다.
         self.create_timer(0.2, self.publish_lane_info)
-        self.create_timer(0.05, self.update_green_straight_mode)
+        self.create_timer(0.05, self.update_initial_straight_mode)
 
         self.get_logger().info(
             f'Subscribing {HIGH_IMAGE_TOPIC}, {TRAFFIC_LIGHT_STATE_TOPIC}, '
             f'{self.scan_topic}, '
             f'{LANE_CYCLE_TOPIC}; publishing {LANE_INFO_TOPIC}, '
             f'{MOTOR_CONTROL_TOPIC}; starting in {self.driving_mode}; '
+            f'initial steer=0 duration={self.initial_straight_duration_sec:.1f}s; '
             f'red stop bbox threshold='
             f'{self.traffic_light_stop_bbox_width_px}x'
             f'{self.traffic_light_stop_bbox_height_px}px'
@@ -306,7 +307,6 @@ class MissionLaneMainNode(Node):
         ):
             self.red_stop_active = True
             self.reset_lane_change_sequence()
-            self.cancel_green_straight_mode()
             self.publish_motor_command(0, 0)
             self.get_logger().info(
                 f'YOLO red_light bbox={bbox_width}x{bbox_height}px reached '
@@ -314,11 +314,17 @@ class MissionLaneMainNode(Node):
                 f'{self.traffic_light_stop_bbox_height_px}px: STOP'
             )
 
-        # bbox 기준으로 멈춘 뒤 green_light가 오면 기존 3초 직진 출발을 수행한다.
+        # bbox 기준으로 멈춘 뒤 green_light가 오면 차선 추종을 바로 재개한다.
         if state == TRAFFIC_LIGHT_GREEN and self.red_stop_active:
             self.red_stop_active = False
-            self.get_logger().info('YOLO green_light after red: GO')
-            self.start_green_straight_mode()
+            self.get_logger().info(
+                'YOLO green_light after red: resuming lane tracking'
+            )
+            if self.initial_straight_active:
+                if self.arm_initial_straight_timer():
+                    self.publish_motor_command(0, self.base_speed)
+            elif self.last_lane_offset is not None:
+                self.publish_lane_offset_command(self.last_lane_offset)
 
     def high_image_callback(self, msg):
         """Display mission state on the high camera when debugging is enabled."""
@@ -369,8 +375,8 @@ class MissionLaneMainNode(Node):
             return self.lidar_left_angle_min_deg, self.lidar_left_angle_max_deg
         return self.lidar_right_angle_min_deg, self.lidar_right_angle_max_deg
 
-    def update_lane_change(self, close, clear):
-        """Change lanes only after observing CLOSE followed by CLEAR."""
+    def update_lane_change(self, close, _clear):
+        """Trigger either lane-change direction on its first CLOSE scan."""
         if self.red_stop_active:
             self.reset_lane_change_sequence()
             return False
@@ -389,41 +395,22 @@ class MissionLaneMainNode(Node):
             self.reset_lane_change_sequence()
             return False
 
-        if not self.lane_change_armed:
-            if not close:
-                return False
-            self.lane_change_armed = True
-            self.clear_sample_count = 0
-            sector_min, sector_max = self.active_lidar_sector_deg()
-            self.get_logger().info(
-                f'{self.driving_mode}: LiDAR CLOSE in '
-                f'{sector_min:+.0f}..{sector_max:+.0f} deg within '
-                f'{self.lidar_overtake_max_distance_m:.2f} m; '
-                'waiting for CLEAR'
-            )
+        if not close:
             return False
+        return self.trigger_lane_change(
+            transition,
+            reason='first LiDAR CLOSE scan',
+        )
 
-        if close:
-            self.clear_sample_count = 0
-            return False
-        if not clear:
-            self.clear_sample_count = 0
-            return False
-
-        self.clear_sample_count += 1
-        if self.clear_sample_count < self.lidar_clear_confirm_scans:
-            return False
-
+    def trigger_lane_change(self, transition, reason):
         previous_mode = self.driving_mode
         self.lane_number = transition[1]
         self.lane_change_counts[transition] += 1
         self.pending_lane_change_target = self.lane_number
-        confirmed_clear_scans = self.clear_sample_count
         self.reset_lane_change_sequence()
         self.publish_lane_info()
         self.get_logger().info(
-            f'Lane change trigger: LiDAR CLOSE followed by '
-            f'{confirmed_clear_scans} CLEAR scans; '
+            f'Lane change trigger: {reason}; '
             f'{previous_mode} -> {self.driving_mode}'
         )
         return True
@@ -469,21 +456,56 @@ class MissionLaneMainNode(Node):
         self.last_lane_offset = offset
         if self.red_stop_active:
             self.publish_motor_command(0, 0)
-        elif self.green_straight_active:
-            if self.green_straight_deadline_ns is None:
-                self.green_straight_deadline_ns = (
-                    self.get_clock().now().nanoseconds
-                    + int(self.green_straight_duration_sec * 1_000_000_000)
-                )
-                self.get_logger().info(
-                    f'Fresh lane offset received after green; holding steer=0 '
-                    f'for {self.green_straight_duration_sec:.1f} seconds'
-                )
-            self.publish_motor_command(0, self.base_speed)
+        elif self.initial_straight_active:
+            if self.arm_initial_straight_timer():
+                self.publish_motor_command(0, self.base_speed)
         else:
             self.publish_lane_offset_command(offset)
 
         self.record_cycle_duration(cycle_start_ns)
+
+    def arm_initial_straight_timer(self):
+        """첫 실제 주행 명령 시점부터 초기 직진 시간을 계산한다."""
+        if self.initial_straight_deadline_ns is not None:
+            return True
+        # drive_control_node가 /motor_control 구독 준비를 마친 뒤부터 센다.
+        if self.motor_pub.get_subscription_count() == 0:
+            return False
+        self.initial_straight_deadline_ns = (
+            self.get_clock().now().nanoseconds
+            + int(self.initial_straight_duration_sec * 1_000_000_000)
+        )
+        self.get_logger().info(
+            f'Initial driving started; holding steer=0 for '
+            f'{self.initial_straight_duration_sec:.1f} seconds'
+        )
+        return True
+
+    def update_initial_straight_mode(self):
+        """첫 주행 명령부터 일정 시간 동안 조향 0으로 직진한다."""
+        if not self.initial_straight_active:
+            return
+
+        if self.red_stop_active:
+            self.publish_motor_command(0, 0)
+            return
+
+        if not self.arm_initial_straight_timer():
+            return
+        deadline_ns = self.initial_straight_deadline_ns
+        if self.get_clock().now().nanoseconds < deadline_ns:
+            self.publish_motor_command(0, self.base_speed)
+            return
+
+        self.initial_straight_active = False
+        self.initial_straight_deadline_ns = None
+        self.get_logger().info(
+            'Initial straight interval complete; resuming lane tracking'
+        )
+        if self.red_stop_active:
+            self.publish_motor_command(0, 0)
+        elif self.last_lane_offset is not None:
+            self.publish_lane_offset_command(self.last_lane_offset)
 
     def record_cycle_duration(self, cycle_start_ns):
         """Log one-second averages from camera callback to motor publication."""
@@ -509,32 +531,6 @@ class MissionLaneMainNode(Node):
         self.cycle_duration_sum_sec = 0.0
         self.cycle_duration_count = 0
         self.cycle_log_window_start_ns = now_ns
-
-    def start_green_straight_mode(self):
-        """초록 출발 후 새 차선 입력을 기다리며 조향 0으로 직진한다."""
-        self.green_straight_active = True
-        self.green_straight_deadline_ns = None
-        self.publish_motor_command(0, self.base_speed)
-
-    def cancel_green_straight_mode(self):
-        self.green_straight_active = False
-        self.green_straight_deadline_ns = None
-
-    def update_green_straight_mode(self):
-        """새 lane_offset 수신 후 3초가 지나면 중앙선 추적을 재개한다."""
-        if not self.green_straight_active:
-            return
-        if self.red_stop_active or self.green_straight_deadline_ns is None:
-            return
-        if self.get_clock().now().nanoseconds < self.green_straight_deadline_ns:
-            return
-
-        self.cancel_green_straight_mode()
-        self.get_logger().info(
-            'Green straight interval complete; resuming lane tracking'
-        )
-        if self.last_lane_offset is not None:
-            self.publish_lane_offset_command(self.last_lane_offset)
 
     def publish_lane_offset_command(self, offset):
         steer = offset
