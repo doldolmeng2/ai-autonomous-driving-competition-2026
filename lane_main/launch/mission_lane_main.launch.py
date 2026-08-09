@@ -39,6 +39,9 @@ PROJECT_ROOT = Path(
 LANE_SEG_ROOT = PROJECT_ROOT / 'lane_seg'
 DEFAULT_MODEL_PATH = LANE_SEG_ROOT / 'models' / 'lane_pidnet_s.pt'
 DEFAULT_DATASET_INFO = LANE_SEG_ROOT / 'models' / 'dataset_info.json'
+DEFAULT_TRAFFIC_LIGHT_MODEL_PATH = (
+    PROJECT_ROOT / 'lane_main' / 'models' / 'traffic_light.onnx'
+)
 
 
 def start_after_readiness(actions):
@@ -69,6 +72,33 @@ def generate_launch_description():
             'lane_seg_root', default_value=str(LANE_SEG_ROOT),
             description='lane_seg 패키지 루트 경로',
         ),
+        DeclareLaunchArgument(
+            'traffic_light_model_path',
+            default_value=str(DEFAULT_TRAFFIC_LIGHT_MODEL_PATH),
+            description='YOLOv8 신호등 ONNX 모델 경로',
+        ),
+        DeclareLaunchArgument(
+            'traffic_light_confidence',
+            default_value='0.7',
+            description='red_light/green_light 최소 신뢰도',
+        ),
+        DeclareLaunchArgument(
+            'traffic_light_frame_interval',
+            default_value='5',
+            description='신호등 추론 및 상태 발행 프레임 간격',
+        ),
+        DeclareLaunchArgument(
+            'traffic_light_red_class_id', default_value='0',
+            description='YOLO red_light class ID',
+        ),
+        DeclareLaunchArgument(
+            'traffic_light_green_class_id', default_value='1',
+            description='YOLO green_light class ID',
+        ),
+        DeclareLaunchArgument(
+            'traffic_light_no_light_class_id', default_value='2',
+            description='YOLO no_light class ID',
+        ),
         DeclareLaunchArgument('device', default_value='cuda'),
         DeclareLaunchArgument(
             'pipeline_rate_hz', default_value='30.0',
@@ -98,6 +128,35 @@ def generate_launch_description():
     )
 
     application_actions = [
+        Node(
+            package='lane_main',
+            executable='traffic_light_yolo_node',
+            name='traffic_light_yolo_node',
+            output='screen',
+            parameters=[{
+                'model_path': LaunchConfiguration('traffic_light_model_path'),
+                'confidence_threshold': ParameterValue(
+                    LaunchConfiguration('traffic_light_confidence'),
+                    value_type=float,
+                ),
+                'frame_interval': ParameterValue(
+                    LaunchConfiguration('traffic_light_frame_interval'),
+                    value_type=int,
+                ),
+                'red_class_id': ParameterValue(
+                    LaunchConfiguration('traffic_light_red_class_id'),
+                    value_type=int,
+                ),
+                'green_class_id': ParameterValue(
+                    LaunchConfiguration('traffic_light_green_class_id'),
+                    value_type=int,
+                ),
+                'no_light_class_id': ParameterValue(
+                    LaunchConfiguration('traffic_light_no_light_class_id'),
+                    value_type=int,
+                ),
+            }],
+        ),
         Node(
             package='lane_offset',
             executable='mission_lane_offset_node',

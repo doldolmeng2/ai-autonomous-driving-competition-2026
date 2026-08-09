@@ -9,7 +9,8 @@ from sensor_msgs.msg import Image, LaserScan
 from std_msgs.msg import Int16, Int16MultiArray
 
 
-LOW_IMAGE_TOPIC = '/camera/low/image_raw'
+HIGH_IMAGE_TOPIC = '/camera/high/image_raw'
+TRAFFIC_LIGHT_STATE_TOPIC = '/traffic_light_state'
 SCAN_TOPIC = '/scan'
 LANE_OFFSET_TOPIC = '/lane_offset'
 LANE_INFO_TOPIC = '/lane_info'
@@ -48,38 +49,27 @@ LANE_CHANGE_MAX_PER_DIRECTION = 1
 
 ##################### 신호등 관련 파라미터 ######################
 DEBUG_VIEW = True
-DEBUG_WINDOW_NAME = 'mission_lane_main_debug'
-TRAFFIC_LIGHT_DEBUG_WINDOW_NAME = 'mission_lane_traffic_light_mask'
+STOP_LINE_DEBUG_WINDOW_NAME = 'mission_lane_stop_line_mask'
 LIDAR_DEBUG_WINDOW_NAME = 'mission_lane_lidar_debug'
 LIDAR_DEBUG_IMAGE_SIZE = 640
 LIDAR_DEBUG_MAX_RANGE_M = 2.0
-TRAFFIC_LIGHT_ROI_HEIGHT_RATIO = 0.55
-TRAFFIC_LIGHT_ROI_X_MIN_RATIO = 0.0
-TRAFFIC_LIGHT_ROI_X_MAX_RATIO = 0.70
-TRAFFIC_LIGHT_MIN_COMPONENT_PIXELS = 15
-TRAFFIC_LIGHT_MAX_ASPECT_RATIO = 3.0
-TRAFFIC_LIGHT_MIN_FILL_RATIO = 0.05
-TRAFFIC_LIGHT_BRIGHT_CORE_MIN_PIXELS = 10
-TRAFFIC_LIGHT_CONFIRM_FRAMES = 3
-# 실제 주행에서 3,000픽셀 조건에 도달하지 못한 경우가 있어 정지 조건을
-# 완화한다. 색상/위치/형태/밝은 LED 중심과 연속 프레임 검증은 그대로 유지한다.
-RED_STOP_PIXEL_COUNT = 1000
-RED_RESUME_PIXEL_COUNT = 700
-GREEN_GO_PIXEL_COUNT = 200
 GREEN_STRAIGHT_DURATION_SEC = 3.0
-# 빨강은 HSV 색상환 양 끝만 사용한다. 6~34 영역의 주황/노랑은 제외한다.
-RED_HUE_LOW_MAX = 5
-RED_HUE_HIGH_MIN = 175
-RED_SATURATION_MIN = 100
-RED_VALUE_MIN = 100
-RED_HLS_SATURATION_MIN = 80
-RED_YCRCB_CR_MIN = 150
-GREEN_HUE_MIN = 35
-GREEN_HUE_MAX = 95
-GREEN_SATURATION_MIN = 60
-GREEN_VALUE_MIN = 80
-GREEN_HLS_SATURATION_MIN = 60
-GREEN_YCRCB_CR_MAX = 135
+
+TRAFFIC_LIGHT_RED = 0
+TRAFFIC_LIGHT_GREEN = 1
+TRAFFIC_LIGHT_NO_LIGHT = 2
+
+# 빨간불 확인 뒤 상단 카메라 영상에서 넓고 두꺼운 흰색 가로선만 찾는다.
+STOP_LINE_ROI_Y_MIN_RATIO = 0.45
+STOP_LINE_ROI_Y_MAX_RATIO = 0.95
+STOP_LINE_ROI_X_MIN_RATIO = 0.05
+STOP_LINE_ROI_X_MAX_RATIO = 0.95
+STOP_LINE_WHITE_SATURATION_MAX = 70
+STOP_LINE_WHITE_VALUE_MIN = 150
+STOP_LINE_MIN_WIDTH_RATIO = 0.45
+STOP_LINE_MIN_HEIGHT_PX = 8
+STOP_LINE_MIN_ASPECT_RATIO = 5.0
+STOP_LINE_CONFIRM_FRAMES = 3
 ###############################################################
 
 
@@ -88,7 +78,8 @@ class MissionLaneMainNode(Node):
     """Mission lane driving node.
 
     PDF flow:
-        /camera/low/image_raw
+        /camera/high/image_raw
+        /traffic_light_state
         /scan
         /lane_offset
             -> mission_lane_main_node
@@ -136,9 +127,8 @@ class MissionLaneMainNode(Node):
             LANE_CHANGE_MAX_PER_DIRECTION,
         )
         self.declare_parameter('debug_view', DEBUG_VIEW)
-        self.declare_parameter('debug_window_name', DEBUG_WINDOW_NAME)
         self.declare_parameter(
-            'traffic_light_debug_window_name', TRAFFIC_LIGHT_DEBUG_WINDOW_NAME
+            'stop_line_debug_window_name', STOP_LINE_DEBUG_WINDOW_NAME
         )
         self.declare_parameter('lidar_debug_window_name', LIDAR_DEBUG_WINDOW_NAME)
         self.declare_parameter('lidar_debug_image_size', LIDAR_DEBUG_IMAGE_SIZE)
@@ -146,53 +136,39 @@ class MissionLaneMainNode(Node):
             'lidar_debug_max_range_m', LIDAR_DEBUG_MAX_RANGE_M
         )
         self.declare_parameter(
-            'traffic_light_roi_height_ratio', TRAFFIC_LIGHT_ROI_HEIGHT_RATIO
-        )
-        self.declare_parameter(
-            'traffic_light_roi_x_min_ratio', TRAFFIC_LIGHT_ROI_X_MIN_RATIO
-        )
-        self.declare_parameter(
-            'traffic_light_roi_x_max_ratio', TRAFFIC_LIGHT_ROI_X_MAX_RATIO
-        )
-        self.declare_parameter(
-            'traffic_light_min_component_pixels',
-            TRAFFIC_LIGHT_MIN_COMPONENT_PIXELS,
-        )
-        self.declare_parameter(
-            'traffic_light_max_aspect_ratio', TRAFFIC_LIGHT_MAX_ASPECT_RATIO
-        )
-        self.declare_parameter(
-            'traffic_light_min_fill_ratio', TRAFFIC_LIGHT_MIN_FILL_RATIO
-        )
-        self.declare_parameter(
-            'traffic_light_bright_core_min_pixels',
-            TRAFFIC_LIGHT_BRIGHT_CORE_MIN_PIXELS,
-        )
-        self.declare_parameter(
-            'traffic_light_confirm_frames', TRAFFIC_LIGHT_CONFIRM_FRAMES
-        )
-        self.declare_parameter('red_stop_pixel_count', RED_STOP_PIXEL_COUNT)
-        self.declare_parameter('red_resume_pixel_count', RED_RESUME_PIXEL_COUNT)
-        self.declare_parameter('green_go_pixel_count', GREEN_GO_PIXEL_COUNT)
-        self.declare_parameter(
             'green_straight_duration_sec', GREEN_STRAIGHT_DURATION_SEC
         )
-        self.declare_parameter('red_hue_low_max', RED_HUE_LOW_MAX)
-        self.declare_parameter('red_hue_high_min', RED_HUE_HIGH_MIN)
-        self.declare_parameter('red_saturation_min', RED_SATURATION_MIN)
-        self.declare_parameter('red_value_min', RED_VALUE_MIN)
         self.declare_parameter(
-            'red_hls_saturation_min', RED_HLS_SATURATION_MIN
+            'stop_line_roi_y_min_ratio', STOP_LINE_ROI_Y_MIN_RATIO
         )
-        self.declare_parameter('red_ycrcb_cr_min', RED_YCRCB_CR_MIN)
-        self.declare_parameter('green_hue_min', GREEN_HUE_MIN)
-        self.declare_parameter('green_hue_max', GREEN_HUE_MAX)
-        self.declare_parameter('green_saturation_min', GREEN_SATURATION_MIN)
-        self.declare_parameter('green_value_min', GREEN_VALUE_MIN)
         self.declare_parameter(
-            'green_hls_saturation_min', GREEN_HLS_SATURATION_MIN
+            'stop_line_roi_y_max_ratio', STOP_LINE_ROI_Y_MAX_RATIO
         )
-        self.declare_parameter('green_ycrcb_cr_max', GREEN_YCRCB_CR_MAX)
+        self.declare_parameter(
+            'stop_line_roi_x_min_ratio', STOP_LINE_ROI_X_MIN_RATIO
+        )
+        self.declare_parameter(
+            'stop_line_roi_x_max_ratio', STOP_LINE_ROI_X_MAX_RATIO
+        )
+        self.declare_parameter(
+            'stop_line_white_saturation_max',
+            STOP_LINE_WHITE_SATURATION_MAX,
+        )
+        self.declare_parameter(
+            'stop_line_white_value_min', STOP_LINE_WHITE_VALUE_MIN
+        )
+        self.declare_parameter(
+            'stop_line_min_width_ratio', STOP_LINE_MIN_WIDTH_RATIO
+        )
+        self.declare_parameter(
+            'stop_line_min_height_px', STOP_LINE_MIN_HEIGHT_PX
+        )
+        self.declare_parameter(
+            'stop_line_min_aspect_ratio', STOP_LINE_MIN_ASPECT_RATIO
+        )
+        self.declare_parameter(
+            'stop_line_confirm_frames', STOP_LINE_CONFIRM_FRAMES
+        )
 
         self.base_speed = int(self.get_parameter('base_speed').value)
         self.max_steer = int(self.get_parameter('max_steer').value)
@@ -243,11 +219,8 @@ class MissionLaneMainNode(Node):
             int(self.get_parameter('lane_change_max_per_direction').value),
         )
         self.debug_view = bool(self.get_parameter('debug_view').value)
-        self.debug_window_name = str(
-            self.get_parameter('debug_window_name').value
-        )
-        self.traffic_light_debug_window_name = str(
-            self.get_parameter('traffic_light_debug_window_name').value
+        self.stop_line_debug_window_name = str(
+            self.get_parameter('stop_line_debug_window_name').value
         )
         self.lidar_debug_window_name = str(
             self.get_parameter('lidar_debug_window_name').value
@@ -259,102 +232,46 @@ class MissionLaneMainNode(Node):
             self.lidar_overtake_max_distance_m,
             float(self.get_parameter('lidar_debug_max_range_m').value),
         )
-        self.traffic_light_roi_height_ratio = float(np.clip(
-            self.get_parameter('traffic_light_roi_height_ratio').value,
-            0.05,
-            1.0,
-        ))
-        self.traffic_light_roi_x_min_ratio = float(np.clip(
-            self.get_parameter('traffic_light_roi_x_min_ratio').value,
-            0.0,
-            0.95,
-        ))
-        self.traffic_light_roi_x_max_ratio = float(np.clip(
-            self.get_parameter('traffic_light_roi_x_max_ratio').value,
-            self.traffic_light_roi_x_min_ratio + 0.05,
-            1.0,
-        ))
-        self.traffic_light_min_component_pixels = max(
-            1,
-            int(self.get_parameter('traffic_light_min_component_pixels').value),
-        )
-        self.traffic_light_max_aspect_ratio = max(
-            1.0,
-            float(self.get_parameter('traffic_light_max_aspect_ratio').value),
-        )
-        self.traffic_light_min_fill_ratio = float(np.clip(
-            self.get_parameter('traffic_light_min_fill_ratio').value,
-            0.0,
-            1.0,
-        ))
-        self.traffic_light_bright_core_min_pixels = max(
-            1,
-            int(
-                self.get_parameter(
-                    'traffic_light_bright_core_min_pixels'
-                ).value
-            ),
-        )
-        self.traffic_light_confirm_frames = max(
-            1, int(self.get_parameter('traffic_light_confirm_frames').value)
-        )
-        self.red_stop_pixel_count = max(
-            1, int(self.get_parameter('red_stop_pixel_count').value)
-        )
-        self.red_resume_pixel_count = max(
-            0, int(self.get_parameter('red_resume_pixel_count').value)
-        )
-        if self.red_resume_pixel_count >= self.red_stop_pixel_count:
-            self.get_logger().warn(
-                'red_resume_pixel_count must be smaller than '
-                'red_stop_pixel_count; using stop threshold - 1'
-            )
-            self.red_resume_pixel_count = self.red_stop_pixel_count - 1
-        self.green_go_pixel_count = max(
-            1, int(self.get_parameter('green_go_pixel_count').value)
-        )
         self.green_straight_duration_sec = max(
             0.0,
             float(self.get_parameter('green_straight_duration_sec').value),
         )
-        self.red_hue_low_max = int(np.clip(
-            self.get_parameter('red_hue_low_max').value, 0, 179
+        self.stop_line_roi_y_min_ratio = float(np.clip(
+            self.get_parameter('stop_line_roi_y_min_ratio').value, 0.0, 0.95
         ))
-        self.red_hue_high_min = int(np.clip(
-            self.get_parameter('red_hue_high_min').value, 0, 179
+        self.stop_line_roi_y_max_ratio = float(np.clip(
+            self.get_parameter('stop_line_roi_y_max_ratio').value,
+            self.stop_line_roi_y_min_ratio + 0.05,
+            1.0,
         ))
-        self.red_saturation_min = int(np.clip(
-            self.get_parameter('red_saturation_min').value, 0, 255
+        self.stop_line_roi_x_min_ratio = float(np.clip(
+            self.get_parameter('stop_line_roi_x_min_ratio').value, 0.0, 0.95
         ))
-        self.red_value_min = int(np.clip(
-            self.get_parameter('red_value_min').value, 0, 255
+        self.stop_line_roi_x_max_ratio = float(np.clip(
+            self.get_parameter('stop_line_roi_x_max_ratio').value,
+            self.stop_line_roi_x_min_ratio + 0.05,
+            1.0,
         ))
-        self.red_hls_saturation_min = int(np.clip(
-            self.get_parameter('red_hls_saturation_min').value, 0, 255
+        self.stop_line_white_saturation_max = int(np.clip(
+            self.get_parameter('stop_line_white_saturation_max').value,
+            0,
+            255,
         ))
-        self.red_ycrcb_cr_min = int(np.clip(
-            self.get_parameter('red_ycrcb_cr_min').value, 0, 255
+        self.stop_line_white_value_min = int(np.clip(
+            self.get_parameter('stop_line_white_value_min').value, 0, 255
         ))
-        self.green_hue_min = int(np.clip(
-            self.get_parameter('green_hue_min').value, 0, 179
+        self.stop_line_min_width_ratio = float(np.clip(
+            self.get_parameter('stop_line_min_width_ratio').value, 0.05, 1.0
         ))
-        self.green_hue_max = int(np.clip(
-            self.get_parameter('green_hue_max').value,
-            self.green_hue_min,
-            179,
-        ))
-        self.green_saturation_min = int(np.clip(
-            self.get_parameter('green_saturation_min').value, 0, 255
-        ))
-        self.green_value_min = int(np.clip(
-            self.get_parameter('green_value_min').value, 0, 255
-        ))
-        self.green_hls_saturation_min = int(np.clip(
-            self.get_parameter('green_hls_saturation_min').value, 0, 255
-        ))
-        self.green_ycrcb_cr_max = int(np.clip(
-            self.get_parameter('green_ycrcb_cr_max').value, 0, 255
-        ))
+        self.stop_line_min_height_px = max(
+            1, int(self.get_parameter('stop_line_min_height_px').value)
+        )
+        self.stop_line_min_aspect_ratio = max(
+            1.0, float(self.get_parameter('stop_line_min_aspect_ratio').value)
+        )
+        self.stop_line_confirm_frames = max(
+            1, int(self.get_parameter('stop_line_confirm_frames').value)
+        )
 
         qos = QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
@@ -366,7 +283,15 @@ class MissionLaneMainNode(Node):
             Int16MultiArray, MOTOR_CONTROL_TOPIC, 10
         )
         self.lane_info_pub = self.create_publisher(Int16, LANE_INFO_TOPIC, 10)
-        self.create_subscription(Image, LOW_IMAGE_TOPIC, self.low_image_callback, qos)
+        self.create_subscription(
+            Image, HIGH_IMAGE_TOPIC, self.high_image_callback, qos
+        )
+        self.create_subscription(
+            Int16,
+            TRAFFIC_LIGHT_STATE_TOPIC,
+            self.traffic_light_state_callback,
+            10,
+        )
         self.create_subscription(LaserScan, self.scan_topic, self.scan_callback, qos)
         self.create_subscription(
             Int16, LANE_OFFSET_TOPIC, self.lane_offset_callback, 10
@@ -378,11 +303,12 @@ class MissionLaneMainNode(Node):
             10,
         )
 
-        self.low_image = None
-        self.red_pixel_count = 0
-        self.green_pixel_count = 0
-        self.red_confirm_count = 0
-        self.green_confirm_count = 0
+        self.high_image = None
+        self.traffic_light_state = TRAFFIC_LIGHT_NO_LIGHT
+        self.stop_line_search_active = False
+        self.stop_line_confirm_count = 0
+        self.stop_line_detected = False
+        self.stop_line_bbox = None
         self.red_stop_active = False
         self.green_straight_active = False
         self.green_straight_deadline_ns = None
@@ -405,7 +331,8 @@ class MissionLaneMainNode(Node):
         self.create_timer(0.05, self.update_lane_change_timer)
 
         self.get_logger().info(
-            f'Subscribing {LOW_IMAGE_TOPIC}, {self.scan_topic}, '
+            f'Subscribing {HIGH_IMAGE_TOPIC}, {TRAFFIC_LIGHT_STATE_TOPIC}, '
+            f'{self.scan_topic}, '
             f'{LANE_OFFSET_TOPIC}; publishing {LANE_INFO_TOPIC}, '
             f'{MOTOR_CONTROL_TOPIC}; starting in {self.driving_mode}'
         )
@@ -414,68 +341,73 @@ class MissionLaneMainNode(Node):
     def driving_mode(self):
         return f'{self.lane_number}lane'
 
-    def low_image_callback(self, msg):
-        self.low_image = msg
+    def traffic_light_state_callback(self, msg):
+        state = int(msg.data)
+        if state not in (
+            TRAFFIC_LIGHT_NO_LIGHT,
+            TRAFFIC_LIGHT_RED,
+            TRAFFIC_LIGHT_GREEN,
+        ):
+            self.get_logger().warn(
+                f'Ignoring invalid traffic light state: {state}',
+                throttle_duration_sec=2.0,
+            )
+            return
+        self.traffic_light_state = state
+
+        # 빨강이 확인되면 즉시 멈추지 않고 high 카메라 정지선 탐색을 latch한다.
+        if (
+            state == TRAFFIC_LIGHT_RED
+            and not self.stop_line_search_active
+            and not self.red_stop_active
+        ):
+            self.stop_line_search_active = True
+            self.stop_line_confirm_count = 0
+            self.stop_line_detected = False
+            self.stop_line_bbox = None
+            self.reset_lane_change_delay()
+            self.cancel_green_straight_mode()
+            self.get_logger().info(
+                f'YOLO red_light: searching stop line while '
+                f'continuing {self.driving_mode}'
+            )
+
+        # 정지선에서 멈춘 뒤 green_light가 오면 기존 3초 직진 출발을 수행한다.
+        if state == TRAFFIC_LIGHT_GREEN and self.red_stop_active:
+            self.red_stop_active = False
+            self.get_logger().info('YOLO green_light after red: GO')
+            self.start_green_straight_mode()
+
+    def high_image_callback(self, msg):
+        """Find a thick horizontal stop line only after red is confirmed."""
+        self.high_image = msg
+        if not self.stop_line_search_active:
+            return
+
         frame = self.to_bgr(msg)
         if frame is None:
             return
 
-        red_mask, green_mask = self.make_traffic_light_masks(frame)
-        self.red_pixel_count = int(cv2.countNonZero(red_mask))
-        self.green_pixel_count = int(cv2.countNonZero(green_mask))
-        red_detected = self.red_pixel_count >= self.red_stop_pixel_count
-        green_detected = self.green_pixel_count >= self.green_go_pixel_count
-
-        if red_detected:
-            self.red_confirm_count += 1
+        stop_line_mask, self.stop_line_bbox = self.detect_stop_line(frame)
+        self.stop_line_detected = self.stop_line_bbox is not None
+        if self.stop_line_detected:
+            self.stop_line_confirm_count += 1
         else:
-            self.red_confirm_count = 0
+            self.stop_line_confirm_count = 0
 
-        # 평소에는 초록을 상태 전환에 사용하지 않는다. 신호등 빨강이 연속으로
-        # 확인되어 정지한 뒤에만 초록 출발 조건을 활성화한다.
-        if (
-            not self.red_stop_active
-            and self.red_confirm_count >= self.traffic_light_confirm_frames
-        ):
+        if self.stop_line_confirm_count >= self.stop_line_confirm_frames:
+            self.stop_line_search_active = False
             self.red_stop_active = True
-            self.cancel_green_straight_mode()
-            self.green_confirm_count = 0
+            self.reset_lane_change_delay()
+            self.publish_motor_command(0, 0)
+            x, y, width, height = self.stop_line_bbox
             self.get_logger().info(
-                f'Red traffic light confirmed: STOP '
-                f'({self.red_pixel_count} pixels)'
+                f'Stop line confirmed from {HIGH_IMAGE_TOPIC}: STOP '
+                f'(x={x}, y={y}, w={width}, h={height})'
             )
 
-        if self.red_stop_active:
-            # 빨강과 초록이 동시에 검출되거나 빨강이 충분히 사라지지 않았으면
-            # 안전을 위해 빨강을 우선하고 초록 연속 확인을 초기화한다.
-            if (
-                self.red_pixel_count < self.red_resume_pixel_count
-                and green_detected
-            ):
-                self.green_confirm_count += 1
-            else:
-                self.green_confirm_count = 0
-
-            if (
-                self.green_confirm_count
-                >= self.traffic_light_confirm_frames
-            ):
-                self.red_stop_active = False
-                self.red_confirm_count = 0
-                self.green_confirm_count = 0
-                self.get_logger().info(
-                    f'Green traffic light confirmed: GO '
-                    f'({self.green_pixel_count} pixels)'
-                )
-                self.start_green_straight_mode()
-            else:
-                self.publish_motor_command(0, 0)
-        else:
-            self.green_confirm_count = 0
-
         if self.debug_view:
-            self.show_debug_view(frame)
-            self.show_traffic_light_debug(frame, red_mask, green_mask)
+            self.show_stop_line_debug(frame, stop_line_mask)
 
     def scan_callback(self, msg):
         """Use the current lane's side sector to detect an overtaken object."""
@@ -518,6 +450,10 @@ class MissionLaneMainNode(Node):
 
     def update_lane_change(self, close, _clear):
         """Latch the first CLOSE observation and change lanes one second later."""
+        if self.stop_line_search_active or self.red_stop_active:
+            self.reset_lane_change_delay()
+            return False
+
         if self.pending_lane_change_target is not None:
             # 초 단위 쿨다운 대신, offset 노드가 목표 차선의 색상 경계
             # 흰 실선을 확인할 때까지 다음 차선 변경 판정을 잠근다.
@@ -549,6 +485,9 @@ class MissionLaneMainNode(Node):
 
     def update_lane_change_timer(self):
         if self.lane_change_deadline_ns is None:
+            return False
+        if self.stop_line_search_active or self.red_stop_active:
+            self.reset_lane_change_delay()
             return False
         if self.get_clock().now().nanoseconds < self.lane_change_deadline_ns:
             return False
@@ -664,230 +603,107 @@ class MissionLaneMainNode(Node):
         command.data = [int(steer), int(speed)]
         self.motor_pub.publish(command)
 
-    def make_traffic_light_masks(self, frame):
-        """HSV+HLS+YCrCb 교집합으로 상단의 빨강/초록 신호만 분리한다."""
+    def detect_stop_line(self, frame):
+        """Return the white mask and widest thick horizontal line bbox."""
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        hls = cv2.cvtColor(frame, cv2.COLOR_BGR2HLS)
-        ycrcb = cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)
-        bright_core_mask = cv2.inRange(hsv, (0, 0, 220), (179, 100, 255))
-
-        red_hsv_low = cv2.inRange(
+        mask = cv2.inRange(
             hsv,
-            (0, self.red_saturation_min, self.red_value_min),
-            (self.red_hue_low_max, 255, 255),
-        )
-        red_hsv_high = cv2.inRange(
-            hsv,
-            (self.red_hue_high_min, self.red_saturation_min, self.red_value_min),
-            (179, 255, 255),
-        )
-        red_hls = cv2.inRange(
-            hls,
-            (0, 0, self.red_hls_saturation_min),
-            (179, 255, 255),
-        )
-        red_ycrcb = cv2.inRange(
-            ycrcb,
-            (0, self.red_ycrcb_cr_min, 0),
-            (255, 255, 255),
-        )
-        red_mask = cv2.bitwise_and(
-            cv2.bitwise_or(red_hsv_low, red_hsv_high), red_hls
-        )
-        red_mask = cv2.bitwise_and(red_mask, red_ycrcb)
-
-        green_hsv = cv2.inRange(
-            hsv,
-            (
-                self.green_hue_min,
-                self.green_saturation_min,
-                self.green_value_min,
-            ),
-            (self.green_hue_max, 255, 255),
-        )
-        green_hls = cv2.inRange(
-            hls,
-            (self.green_hue_min, 0, self.green_hls_saturation_min),
-            (self.green_hue_max, 255, 255),
-        )
-        green_ycrcb = cv2.inRange(
-            ycrcb,
-            (0, 0, 0),
-            (255, self.green_ycrcb_cr_max, 255),
-        )
-        green_mask = cv2.bitwise_and(green_hsv, green_hls)
-        green_mask = cv2.bitwise_and(green_mask, green_ycrcb)
-
-        roi_bottom = int(round(
-            frame.shape[0] * self.traffic_light_roi_height_ratio
-        ))
-        roi_x_min = int(round(
-            frame.shape[1] * self.traffic_light_roi_x_min_ratio
-        ))
-        roi_x_max = int(round(
-            frame.shape[1] * self.traffic_light_roi_x_max_ratio
-        ))
-        red_mask[roi_bottom:, :] = 0
-        green_mask[roi_bottom:, :] = 0
-        red_mask[:, :roi_x_min] = 0
-        red_mask[:, roi_x_max:] = 0
-        green_mask[:, :roi_x_min] = 0
-        green_mask[:, roi_x_max:] = 0
-
-        return (
-            self.filter_traffic_light_components(red_mask, bright_core_mask),
-            self.filter_traffic_light_components(green_mask, bright_core_mask),
+            (0, 0, self.stop_line_white_value_min),
+            (179, self.stop_line_white_saturation_max, 255),
         )
 
-    def filter_traffic_light_components(self, mask, bright_core_mask):
-        """형태와 밝은 LED 중심을 만족하는 가장 큰 신호등 후보만 남긴다."""
-        kernel = np.ones((3, 3), dtype=np.uint8)
-        cleaned = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-        component_count, labels, stats, _ = cv2.connectedComponentsWithStats(
-            cleaned
+        height, width = mask.shape
+        y_min = int(round(height * self.stop_line_roi_y_min_ratio))
+        y_max = int(round(height * self.stop_line_roi_y_max_ratio))
+        x_min = int(round(width * self.stop_line_roi_x_min_ratio))
+        x_max = int(round(width * self.stop_line_roi_x_max_ratio))
+        mask[:y_min, :] = 0
+        mask[y_max:, :] = 0
+        mask[:, :x_min] = 0
+        mask[:, x_max:] = 0
+
+        # 작은 잡음을 지우고 가로 방향의 짧은 끊김만 연결한다.
+        mask = cv2.morphologyEx(
+            mask,
+            cv2.MORPH_OPEN,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (5, 3)),
         )
+        mask = cv2.morphologyEx(
+            mask,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (15, 3)),
+        )
+
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(
+            mask, connectivity=8
+        )
+        min_width = int(round(width * self.stop_line_min_width_ratio))
         best_label = None
-        best_area = 0
-        for label in range(1, component_count):
-            area = int(stats[label, cv2.CC_STAT_AREA])
-            if area < self.traffic_light_min_component_pixels:
-                continue
+        best_bbox = None
+        best_width = 0
+        for label in range(1, count):
             x = int(stats[label, cv2.CC_STAT_LEFT])
             y = int(stats[label, cv2.CC_STAT_TOP])
-            width = int(stats[label, cv2.CC_STAT_WIDTH])
-            height = int(stats[label, cv2.CC_STAT_HEIGHT])
-            short_side = max(1, min(width, height))
-            aspect_ratio = max(width, height) / short_side
-            fill_ratio = area / max(1, width * height)
-            bright_core_pixels = cv2.countNonZero(
-                bright_core_mask[y:y + height, x:x + width]
-            )
-            if aspect_ratio > self.traffic_light_max_aspect_ratio:
+            component_width = int(stats[label, cv2.CC_STAT_WIDTH])
+            component_height = int(stats[label, cv2.CC_STAT_HEIGHT])
+            aspect_ratio = component_width / max(1, component_height)
+            if component_width < min_width:
                 continue
-            if fill_ratio < self.traffic_light_min_fill_ratio:
+            if component_height < self.stop_line_min_height_px:
                 continue
-            if (
-                bright_core_pixels
-                < self.traffic_light_bright_core_min_pixels
-            ):
+            if aspect_ratio < self.stop_line_min_aspect_ratio:
                 continue
-            if area > best_area:
-                best_area = area
+            if component_width > best_width:
                 best_label = label
+                best_width = component_width
+                best_bbox = (x, y, component_width, component_height)
 
-        filtered = np.zeros_like(cleaned)
+        filtered = np.zeros_like(mask)
         if best_label is not None:
             filtered[labels == best_label] = 255
-        return filtered
+        return filtered, best_bbox
 
-    def show_traffic_light_debug(self, frame, red_mask, green_mask):
-        """검출된 빨강과 초록 픽셀만 검은 배경 위에 표시한다."""
-        debug = np.zeros_like(frame)
-        debug[red_mask > 0] = (0, 0, 255)
-        debug[green_mask > 0] = (0, 255, 0)
-        cv2.imshow(self.traffic_light_debug_window_name, debug)
+    def show_stop_line_debug(self, frame, stop_line_mask):
+        """Show the high-camera stop-line ROI and accepted candidate."""
+        debug = frame.copy()
+        height, width = frame.shape[:2]
+        top_left = (
+            int(round(width * self.stop_line_roi_x_min_ratio)),
+            int(round(height * self.stop_line_roi_y_min_ratio)),
+        )
+        bottom_right = (
+            int(round(width * self.stop_line_roi_x_max_ratio)),
+            int(round(height * self.stop_line_roi_y_max_ratio)),
+        )
+        cv2.rectangle(debug, top_left, bottom_right, (0, 255, 255), 2)
+        debug[stop_line_mask > 0] = (255, 0, 255)
+        if self.stop_line_bbox is not None:
+            x, y, component_width, component_height = self.stop_line_bbox
+            cv2.rectangle(
+                debug,
+                (x, y),
+                (x + component_width, y + component_height),
+                (0, 0, 255),
+                3,
+            )
+        cv2.putText(
+            debug,
+            f'STOP LINE {self.stop_line_confirm_count}/'
+            f'{self.stop_line_confirm_frames}',
+            (10, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+        cv2.imshow(self.stop_line_debug_window_name, debug)
         cv2.waitKey(1)
 
     def publish_lane_info(self):
         lane_info = Int16()
         lane_info.data = self.lane_number
         self.lane_info_pub.publish(lane_info)
-
-    def show_debug_view(self, frame):
-        """저해상도 카메라 위에 미션 차선과 LiDAR 추월 상태를 표시한다."""
-        debug = frame.copy()
-        sector_min, sector_max = self.active_lidar_sector_deg()
-        panel_height = min(debug.shape[0], 225)
-        panel_width = min(debug.shape[1], 640)
-        overlay = debug.copy()
-        cv2.rectangle(
-            overlay, (0, 0), (panel_width, panel_height), (0, 0, 0), -1
-        )
-        cv2.addWeighted(overlay, 0.65, debug, 0.35, 0.0, debug)
-
-        if self.pending_lane_change_target is not None:
-            state = f'WAIT LANE {self.pending_lane_change_target} BOUNDARY LINE'
-        elif not self.lane_change_direction_available():
-            next_lane = 1 if self.lane_number == 2 else 2
-            state = f'LIMIT: {self.lane_number}->{next_lane} USED'
-        elif self.lane_change_armed:
-            remaining_sec = max(
-                0.0,
-                (
-                    self.lane_change_deadline_ns
-                    - self.get_clock().now().nanoseconds
-                ) / 1_000_000_000,
-            )
-            state = f'CLOSE: CHANGE IN {remaining_sec:.1f}s'
-        else:
-            state = 'WATCH CLOSE'
-        if self.red_stop_active:
-            drive_state = 'STOP'
-        elif self.green_straight_active:
-            drive_state = (
-                'STRAIGHT: WAIT LANE'
-                if self.green_straight_deadline_ns is None
-                else 'STRAIGHT: 3 SEC'
-            )
-        else:
-            drive_state = 'LANE TRACK'
-        lines = [
-            ('MISSION LANE MAIN', (255, 255, 255)),
-            (
-                f'mode: {self.driving_mode}  lidar: '
-                f'{sector_min:+.0f}..{sector_max:+.0f} deg',
-                (0, 255, 255),
-            ),
-            (
-                f'lidar sector: {self.lidar_sector_state}  '
-                f'min={self.format_lidar_distance()}  '
-                f'points={self.lidar_sector_point_count}',
-                (
-                    (0, 0, 255) if self.lidar_sector_state == 'CLOSE'
-                    else (0, 255, 255) if self.lidar_sector_state == 'MID'
-                    else (0, 255, 0)
-                ),
-            ),
-            (
-                f'state: {state}',
-                (0, 255, 0) if self.lane_change_armed else (255, 255, 255),
-            ),
-            (
-                f'lidar: close<={self.lidar_overtake_max_distance_m:.2f}m  '
-                f'delay={self.lidar_close_lane_change_delay_sec:.1f}s',
-                (200, 200, 200),
-            ),
-            (
-                f'changes: 1->2 {self.lane_change_counts[(1, 2)]}/'
-                f'{self.lane_change_max_per_direction}  '
-                f'2->1 {self.lane_change_counts[(2, 1)]}/'
-                f'{self.lane_change_max_per_direction}',
-                (200, 200, 200),
-            ),
-            (
-                f'light: red={self.red_pixel_count}  green={self.green_pixel_count}  '
-                f'{drive_state}  '
-                f'(R {self.red_confirm_count}/'
-                f'{self.traffic_light_confirm_frames}, G '
-                f'{self.green_confirm_count}/'
-                f'{self.traffic_light_confirm_frames})',
-                (0, 0, 255) if self.red_stop_active else (0, 255, 0),
-            ),
-        ]
-        for index, (text, color) in enumerate(lines):
-            cv2.putText(
-                debug,
-                text,
-                (10, 24 + index * 27),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.62,
-                color,
-                2,
-                cv2.LINE_AA,
-            )
-
-        cv2.imshow(self.debug_window_name, debug)
-        cv2.waitKey(1)
 
     def format_lidar_distance(self):
         if self.lidar_sector_min_distance is None:

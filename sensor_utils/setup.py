@@ -27,6 +27,7 @@ setup(
             'lidar_viewer_node = sensor_utils.lidar_viewer_node:main',
             'camera_calibration_node = sensor_utils.camera_calibration_node:main',
             'camera_pose_check_node = sensor_utils.camera_pose_check_node:main',
+            'hsv_ycrcb_tuner_node = sensor_utils.hsv_ycrcb_tuner_node:main',
         ],
     },
 )
