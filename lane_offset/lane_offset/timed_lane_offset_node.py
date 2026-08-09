@@ -95,7 +95,7 @@ SMALL_COMPACT_MIN_ELONGATION = 2.0
 # 차가 정상 위치일 때 오른쪽 실선이 있어야 할 BEV 화면 x.
 # 기존 카메라 좌표 보정값을 유지한 값이므로, BEV 적용 후에는 디버그 화면의
 # right_x를 보고 다시 조정해야 한다.
-TARGET_RIGHT_X = 540
+TARGET_RIGHT_X = 505
 # 초록 매트 검증을 통과한 오른쪽 실선이 이 프레임 수만큼 연속으로 보일 때만
 # 중앙선 fallback에서 오른쪽 실선 제어로 복귀한다.
 RIGHT_GREEN_STABLE_FRAMES = 10
@@ -140,7 +140,7 @@ OFFSET_SMOOTHING_ALPHA = 1.0
 
 ######################## 디버그 시각화 ########################
 # launch 파일에서 덮어쓰지 않고 이 노드의 상수로 디버그 창 여부를 결정한다.
-DEBUG_VIEW = False
+DEBUG_VIEW = True
 WINDOW_NAME = 'timed_lane_offset_ngg'
 WHITE_MASK_WINDOW_NAME = 'ngg_white_mask'
 GREEN_MASK_WINDOW_NAME = 'ngg_green_mask'

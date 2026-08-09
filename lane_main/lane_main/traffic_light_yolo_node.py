@@ -34,7 +34,7 @@ RED_CLASS_ID = 2
 GREEN_CLASS_ID = 0
 NO_LIGHT_CLASS_ID = 1
 CUDA_DEVICE_ID = 0
-DEBUG_VIEW = False
+DEBUG_VIEW = True
 DEBUG_WINDOW_NAME = 'traffic_light_yolo_bbox'
 
 
@@ -374,6 +374,23 @@ class TrafficLightYoloNode(Node):
 
     def show_debug(self, frame, state, confidence, bbox):
         debug = frame.copy()
+        # 추론 선택 단계와 동일한 임계값을 시각화에도 한 번 더 적용한다.
+        # 임계값 미만 결과에는 클래스명이나 bbox를 표시하지 않는다.
+        if confidence < self.confidence_threshold:
+            cv2.putText(
+                debug,
+                f'no detection >= {self.confidence_threshold:.2f}',
+                (10, 28),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (180, 180, 180),
+                2,
+                cv2.LINE_AA,
+            )
+            cv2.imshow(self.debug_window_name, debug)
+            cv2.waitKey(1)
+            return
+
         labels = {
             STATE_RED_LIGHT: ('red_light', (0, 0, 255)),
             STATE_GREEN_LIGHT: ('green_light', (0, 255, 0)),

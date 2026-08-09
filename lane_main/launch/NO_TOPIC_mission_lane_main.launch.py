@@ -96,7 +96,7 @@ def generate_launch_description():
             description='Camera, segmentation, control, and Arduino command rate',
         ),
         DeclareLaunchArgument(
-            'debug_view', default_value='false',
+            'debug_view', default_value='true',
             description=(
                 '메인 노드 및 PIDNet 추론 결과 OpenCV 디버그 창 표시'
             ),

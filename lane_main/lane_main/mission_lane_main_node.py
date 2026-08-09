@@ -47,13 +47,13 @@ LANE_CHANGE_MAX_PER_DIRECTION = 1
 
 
 ##################### 신호등 관련 파라미터 ######################
-DEBUG_VIEW = False
+DEBUG_VIEW = True
 TRAFFIC_DEBUG_WINDOW_NAME = 'mission_lane_traffic_light'
 LIDAR_DEBUG_WINDOW_NAME = 'mission_lane_lidar_debug'
 LIDAR_DEBUG_IMAGE_SIZE = 640
 LIDAR_DEBUG_MAX_RANGE_M = 2.0
-TRAFFIC_LIGHT_STOP_BBOX_WIDTH_PX = 250
-TRAFFIC_LIGHT_STOP_BBOX_HEIGHT_PX = 100
+TRAFFIC_LIGHT_STOP_BBOX_WIDTH_PX = 190
+TRAFFIC_LIGHT_STOP_BBOX_HEIGHT_PX = 60
 
 TRAFFIC_LIGHT_RED = 0
 TRAFFIC_LIGHT_GREEN = 1
@@ -234,6 +234,9 @@ class MissionLaneMainNode(Node):
         self.traffic_light_state = TRAFFIC_LIGHT_NO_LIGHT
         self.traffic_light_bbox_size = (0, 0)
         self.red_stop_active = False
+        # 유효한 RED 정지 후 GREEN 출발까지 한 번 완료하면 이후 신호등은
+        # 시각화에만 반영하고 주행 제어에서는 영구적으로 무시한다.
+        self.traffic_light_mission_complete = False
         self.initial_straight_active = self.initial_straight_duration_sec > 0.0
         self.initial_straight_deadline_ns = None
         self.last_lane_offset = None
@@ -293,6 +296,9 @@ class MissionLaneMainNode(Node):
             max(0, int(msg.data[1])),
             max(0, int(msg.data[2])),
         )
+        if self.traffic_light_mission_complete:
+            return
+
         bbox_width, bbox_height = self.traffic_light_bbox_size
         stop_bbox_reached = (
             bbox_width >= self.traffic_light_stop_bbox_width_px
@@ -317,8 +323,10 @@ class MissionLaneMainNode(Node):
         # bbox 기준으로 멈춘 뒤 green_light가 오면 차선 추종을 바로 재개한다.
         if state == TRAFFIC_LIGHT_GREEN and self.red_stop_active:
             self.red_stop_active = False
+            self.traffic_light_mission_complete = True
             self.get_logger().info(
-                'YOLO green_light after red: resuming lane tracking'
+                'YOLO green_light after red: resuming lane tracking; '
+                'all subsequent traffic-light detections will be ignored'
             )
             if self.initial_straight_active:
                 if self.arm_initial_straight_timer():
@@ -552,6 +560,15 @@ class MissionLaneMainNode(Node):
             bbox_width >= self.traffic_light_stop_bbox_width_px
             and bbox_height >= self.traffic_light_stop_bbox_height_px
         )
+        bbox_stop_state = (
+            'IGNORED'
+            if self.traffic_light_mission_complete
+            else 'STOPPED'
+            if self.red_stop_active
+            else 'READY'
+            if bbox_ready
+            else 'WAIT'
+        )
         cv2.rectangle(debug, (0, 0), (width - 1, 72), (0, 0, 0), -1)
         cv2.putText(
             debug,
@@ -565,7 +582,7 @@ class MissionLaneMainNode(Node):
         )
         cv2.putText(
             debug,
-            f'BBOX STOP: {"STOPPED" if self.red_stop_active else "READY" if bbox_ready else "WAIT"} '
+            f'BBOX STOP: {bbox_stop_state} '
             f'(threshold={self.traffic_light_stop_bbox_width_px}x'
             f'{self.traffic_light_stop_bbox_height_px}px)',
             (10, 62),
@@ -598,8 +615,14 @@ class MissionLaneMainNode(Node):
             self.traffic_light_state, ('UNKNOWN', (0, 165, 255))
         )
         bbox_width, bbox_height = self.traffic_light_bbox_size
+        control_state = (
+            'IGNORED AFTER RED->GREEN'
+            if self.traffic_light_mission_complete
+            else 'ACTIVE'
+        )
         return (
-            f'YOLO LIGHT: {label}  bbox={bbox_width}x{bbox_height}px (low cam)',
+            f'YOLO LIGHT: {label}  bbox={bbox_width}x{bbox_height}px '
+            f'(low cam, {control_state})',
             color,
         )
 
