@@ -12,6 +12,7 @@
 표시:
   - 세로 측면선 = 파란 선,  가로 끝선 = 분홍 선  (검출된 선만 깔끔하게)
   - 수평·상하 각도가 모두 GT에 맞으면 화면에 크게 'SUCCESS'
+  - GT와 다르면 MOVE LEFT/RIGHT 또는 TILT UP/DOWN으로 카메라 보정 방향 표시
 
 정렬 로직(2단계):
   - 수평(좌우) : 양쪽 세로선 '바깥쪽 edge' x (원근 기울기 피팅, 두 선 평균)
@@ -55,6 +56,9 @@ EDGE_MARGIN = 6
 
 X_TOLERANCE_PX = 8.0
 Y_TOLERANCE_PX = 6.0
+# 오차의 부호는 카메라를 보정할 방향을 나타낸다.
+# +X: 오른쪽, -X: 왼쪽 / +Y: 아래, -Y: 위
+# 카메라가 반대 방향으로 설치된 경우에는 해당 SIGN을 -1로 바꾸면 된다.
 X_SIGN = +1
 Y_SIGN = +1
 
@@ -218,6 +222,14 @@ def measure_horizontal_outer(bgr, roi_frac):
             'rx': rx, 'ry': ry}
 
 
+def adjustment_direction(delta, tolerance, negative_direction,
+                         positive_direction):
+    """Return the camera correction direction, or None when no move is needed."""
+    if delta is None or abs(delta) <= tolerance:
+        return None
+    return positive_direction if delta > 0 else negative_direction
+
+
 class ParkingAligner:
     def __init__(self, gt=None):
         self.gt = gt   # {'left':{'roi','x'}, 'right':{'roi','x'}, 'h':{'roi','y'}}
@@ -292,6 +304,13 @@ class ParkingAligner:
         out['x_aligned'], out['y_aligned'] = x_ok, y_ok
         out['success'] = x_ok and y_ok
         out['step'] = 2 if x_ok else 1
+        out['x_direction'] = adjustment_direction(
+            dx, X_TOLERANCE_PX, 'LEFT', 'RIGHT')
+        out['y_direction'] = adjustment_direction(
+            dy, Y_TOLERANCE_PX, 'UP', 'DOWN')
+        # 2단계 정렬 순서에서 지금 우선해야 할 방향.
+        out['direction'] = (out['x_direction'] if not x_ok
+                            else out['y_direction'])
         return out
 
 
@@ -345,10 +364,24 @@ def draw_overlay(frame, aligner, out):
     elif SHOW_HINT:
         dx, dy = out.get('dx'), out.get('dy')
         if out.get('step') == 1:
-            hint = ('ALIGN X: %+.0f px' % dx) if dx is not None else 'X: side line lost'
+            direction = out.get('x_direction')
+            if dx is None:
+                hint = 'X: SIDE LINE LOST'
+            elif direction == 'LEFT':
+                hint = '<- MOVE CAMERA LEFT  (%.0f px)' % abs(dx)
+            else:
+                hint = 'MOVE CAMERA RIGHT ->  (%.0f px)' % abs(dx)
         else:
-            hint = ('ADJUST ANGLE: %+.0f px' % dy) if dy is not None else 'Y: end line lost'
-        _put(vis, hint, (12, 30), 0.7, COL_HINT, 2)
+            direction = out.get('y_direction')
+            if dy is None:
+                hint = 'Y: END LINE LOST'
+            elif direction == 'UP':
+                hint = '^ TILT CAMERA UP  (%.0f px)' % abs(dy)
+            else:
+                hint = 'v TILT CAMERA DOWN  (%.0f px)' % abs(dy)
+        (tw, _), _ = cv2.getTextSize(
+            hint, cv2.FONT_HERSHEY_SIMPLEX, 0.75, 2)
+        _put(vis, hint, (max(12, (w - tw) // 2), 34), 0.75, COL_HINT, 2)
     return vis
 
 
