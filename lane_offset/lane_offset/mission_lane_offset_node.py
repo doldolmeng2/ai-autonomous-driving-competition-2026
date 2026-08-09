@@ -177,7 +177,7 @@ OFFSET_SMOOTHING_ALPHA = 1.0
 
 ######################## 디버그 시각화 ########################
 # launch 파일에서 덮어쓰지 않고 이 노드의 상수로 디버그 창 여부를 결정한다.
-DEBUG_VIEW = True
+DEBUG_VIEW = False
 WINDOW_NAME = 'mission_lane_offset_debug'
 SOLID_MASK_WINDOW_NAME = 'mission_lane_offset_lane_solid_mask'
 DASHED_MASK_WINDOW_NAME = 'mission_lane_offset_lane_dashed_mask'

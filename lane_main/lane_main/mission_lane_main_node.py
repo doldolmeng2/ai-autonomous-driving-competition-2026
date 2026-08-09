@@ -20,7 +20,7 @@ MOTOR_CONTROL_TOPIC = '/motor_control'
 ######## 최대 조향각(angle임. +-45도) 및 속도(PWM. 0~255) ########
 BASE_SPEED = 255
 MAX_STEER = 45
-INITIAL_STRAIGHT_DURATION_SEC = 1.0
+INITIAL_STRAIGHT_DURATION_SEC = 2.0
 ##############################################################
 
 
@@ -36,8 +36,8 @@ LIDAR_RIGHT_ANGLE_MIN_DEG = 106.0
 LIDAR_RIGHT_ANGLE_MAX_DEG = 107.0
 LIDAR_LEFT_ANGLE_MIN_DEG = -107.0
 LIDAR_LEFT_ANGLE_MAX_DEG = -106.0
-LIDAR_OVERTAKE_MAX_DISTANCE_M = 1.0
-LIDAR_OVERTAKE_CLEAR_DISTANCE_M = 1.2
+LIDAR_OVERTAKE_MAX_DISTANCE_M = 0.8
+LIDAR_OVERTAKE_CLEAR_DISTANCE_M = 1.0
 LIDAR_DETECT_CONFIRM_SCANS = 3
 LIDAR_CLEAR_CONFIRM_SCANS = 3
 # 한 번의 노드 실행에서 각 방향(1->2, 2->1)으로 허용할 최대 변경 횟수.
@@ -47,7 +47,7 @@ LANE_CHANGE_MAX_PER_DIRECTION = 1
 
 
 ##################### 신호등 관련 파라미터 ######################
-DEBUG_VIEW = True
+DEBUG_VIEW = False
 TRAFFIC_DEBUG_WINDOW_NAME = 'mission_lane_traffic_light'
 LIDAR_DEBUG_WINDOW_NAME = 'mission_lane_lidar_debug'
 LIDAR_DEBUG_IMAGE_SIZE = 640
