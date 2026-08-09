@@ -35,6 +35,7 @@ from launch.events import Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def start_after_readiness(actions):
@@ -67,6 +68,14 @@ def generate_launch_description():
             description='lane_seg 폴더 경로. 비우면 저장소 안에서 찾는다',
         ),
         DeclareLaunchArgument('device', default_value='cuda'),
+        DeclareLaunchArgument(
+            'pipeline_rate_hz', default_value='30.0',
+            description='Camera, segmentation, control, and Arduino command rate',
+        ),
+        DeclareLaunchArgument(
+            'lidar_rate_hz', default_value='10.0',
+            description='LiDAR scan rate; fixed default is 10 Hz',
+        ),
         DeclareLaunchArgument(
             'debug_view', default_value='false',
             description='OpenCV 디버그 창. 주행 중에는 끄는 게 좋다',
@@ -102,6 +111,9 @@ def generate_launch_description():
                 'dataset_info': LaunchConfiguration('dataset_info'),
                 'lane_seg_root': LaunchConfiguration('lane_seg_root'),
                 'device': LaunchConfiguration('device'),
+                'processing_rate_hz': ParameterValue(
+                    LaunchConfiguration('pipeline_rate_hz'), value_type=float
+                ),
                 'debug_view': LaunchConfiguration('debug_view'),
                 'fallback_to_color': LaunchConfiguration('fallback_to_color'),
             }],
@@ -117,6 +129,9 @@ def generate_launch_description():
             output='screen',
             parameters=[{
                 'steer_pid_profile': 'timed',
+                'command_rate_hz': ParameterValue(
+                    LaunchConfiguration('pipeline_rate_hz'), value_type=float
+                ),
             }],
         ),
     ]
@@ -126,7 +141,14 @@ def generate_launch_description():
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(
                 str(sensor_topic_share / 'launch' / 'sensors.launch.py')
-            )
+            ),
+            launch_arguments={
+                'camera_rate_hz': LaunchConfiguration('pipeline_rate_hz'),
+                'arduino_command_rate_hz': LaunchConfiguration(
+                    'pipeline_rate_hz'
+                ),
+                'lidar_rate_hz': LaunchConfiguration('lidar_rate_hz'),
+            }.items(),
         ),
         RegisterEventHandler(OnProcessExit(
             target_action=readiness,

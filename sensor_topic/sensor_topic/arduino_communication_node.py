@@ -10,6 +10,8 @@ from std_msgs.msg import Float32MultiArray, Int16, Int16MultiArray
 
 from .serial_port import open_serial
 
+LATENCY_LOG_PERIOD_SEC = 1.0
+
 
 MAX_RX_BUFFER_BYTES = 4096
 
@@ -66,7 +68,7 @@ class ArduinoCommunicationNode(Node):
             'steering_raw_topic', '/arduino/steering_raw'
         )
         self.declare_parameter('sensor_count', 6)
-        self.declare_parameter('command_rate_hz', 20.0)
+        self.declare_parameter('command_rate_hz', 30.0)
         self.declare_parameter('command_timeout_sec', 0.5)
         self.declare_parameter('max_steer_pwm', 150)
         self.declare_parameter('max_drive_pwm', 230)
@@ -103,6 +105,11 @@ class ArduinoCommunicationNode(Node):
         self.rx_buffer = bytearray()
         self.command = (0, 0)
         self.last_command_received = None
+        self.command_received_at = None
+        self.command_generation = 0
+        self.last_written_command_generation = 0
+        self.command_to_serial_times = []
+        self.last_latency_log_time = time.monotonic()
 
         self.ultrasonic_publisher = self.create_publisher(
             Float32MultiArray,
@@ -134,6 +141,8 @@ class ArduinoCommunicationNode(Node):
             max(-self.max_drive_pwm, min(self.max_drive_pwm, drive)),
         )
         self.last_command_received = time.monotonic()
+        self.command_received_at = time.perf_counter()
+        self.command_generation += 1
 
     def poll(self):
         if self.serial is None and not self.open():
@@ -148,9 +157,39 @@ class ArduinoCommunicationNode(Node):
             command = (0, 0)
 
         # Safety-critical command transmission always precedes sensor reads.
+        self.record_command_to_serial_time()
         if not self.write_command(*command):
             return
         self.read_available()
+
+    def record_command_to_serial_time(self):
+        """새 ROS 명령이 serial.write 직전까지 기다린 시간을 기록한다."""
+        command_received_at = getattr(self, 'command_received_at', None)
+        command_generation = getattr(self, 'command_generation', 0)
+        last_written_generation = getattr(
+            self, 'last_written_command_generation', 0
+        )
+        if (
+            command_received_at is None
+            or command_generation == last_written_generation
+        ):
+            return
+        self.last_written_command_generation = command_generation
+        self.command_to_serial_times.append(
+            time.perf_counter() - command_received_at
+        )
+        now = time.monotonic()
+        if now - self.last_latency_log_time < LATENCY_LOG_PERIOD_SEC:
+            return
+        times = self.command_to_serial_times
+        self.command_to_serial_times = []
+        self.last_latency_log_time = now
+        if times:
+            self.get_logger().info(
+                '[PIPELINE] arduino_command수신→serial.write직전 '
+                f'{1000 * sum(times) / len(times):.1f}ms 평균 / '
+                f'{1000 * max(times):.1f}ms 최대 ({len(times)}명령)'
+            )
 
     def open(self):
         now = time.monotonic()

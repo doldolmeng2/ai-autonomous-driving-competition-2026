@@ -63,6 +63,12 @@ CLASS_TO_COLOR = {
     # 같은 상태가 된다.
 }
 
+RAW_CAMERA_WINDOW_NAME = 'PIDNet-S Raw Camera'
+SEGMENTATION_OVERLAY_WINDOW_NAME = 'PIDNet-S Segmentation Overlay'
+SEGMENTATION_OVERLAY_ALPHA = 0.55
+PROCESSING_RATE_HZ = 30.0
+LATENCY_LOG_PERIOD_SEC = 1.0
+
 # lane_offset/lane_offset/seg_lane_offset_node.py -> 저장소 루트 -> lane_seg
 # colcon 이 symlink 설치라 소스 위치가 그대로 잡힌다. 아니면 -p 로 지정할 것.
 DEFAULT_LANE_SEG = Path(__file__).resolve().parents[2] / 'lane_seg'
@@ -84,9 +90,10 @@ class SegLaneOffsetNode(TimedLaneOffsetNggNode):
         )
         self.declare_parameter('lane_seg_root', str(DEFAULT_LANE_SEG))
         self.declare_parameter('device', 'cuda')
+        self.declare_parameter('processing_rate_hz', PROCESSING_RATE_HZ)
         # 추론이 실패했을 때 색 임계값으로 되돌아갈지. 끄면 예외가 그대로 올라간다.
         self.declare_parameter('fallback_to_color', True)
-        self.declare_parameter('log_period_sec', 5.0)
+        self.declare_parameter('log_period_sec', LATENCY_LOG_PERIOD_SEC)
 
         # 빈 문자열이면 기본 경로를 쓴다. 런치 인자를 안 넘겼을 때를 위한 것이다.
         self.model_path = str(self.get_parameter('model_path').value) or str(
@@ -99,16 +106,59 @@ class SegLaneOffsetNode(TimedLaneOffsetNggNode):
             DEFAULT_LANE_SEG
         )
         self.device = str(self.get_parameter('device').value)
+        self.processing_rate_hz = max(
+            1.0, float(self.get_parameter('processing_rate_hz').value)
+        )
         self.fallback_to_color = bool(self.get_parameter('fallback_to_color').value)
         self.log_period_sec = float(self.get_parameter('log_period_sec').value)
 
         self.segmenter = None
         self.palette = None
+        self.visualization_palette = None
         self.using_fallback = False
         self.infer_times = []
+        self.camera_to_offset_times = []
         self.last_log_time = time.monotonic()
+        self.latest_image_msg = None
+        self.latest_image_received_at = None
+        self.active_frame_received_at = None
 
         self.setup_segmenter()
+        self.processing_timer = self.create_timer(
+            1.0 / self.processing_rate_hz,
+            self.process_latest_frame,
+        )
+        self.get_logger().info(
+            f'Latest-frame segmentation processing fixed at '
+            f'{self.processing_rate_hz:.1f} Hz'
+        )
+
+    def image_callback(self, msg):
+        """카메라 큐를 처리하지 않고 가장 최근 프레임 하나만 보관한다."""
+        self.latest_image_msg = msg
+        self.latest_image_received_at = time.perf_counter()
+
+    def process_latest_frame(self):
+        """고정 주기마다 새로 도착한 최신 프레임만 한 번 처리한다."""
+        msg = self.latest_image_msg
+        if msg is None:
+            return
+        received_at = self.latest_image_received_at
+        self.latest_image_msg = None
+        self.latest_image_received_at = None
+        self.active_frame_received_at = received_at
+        try:
+            super().image_callback(msg)
+        finally:
+            self.active_frame_received_at = None
+
+    def publish_offset(self, value):
+        """offset 발행 시 카메라 ROS 수신부터의 처리 지연을 함께 기록한다."""
+        super().publish_offset(value)
+        if self.active_frame_received_at is not None:
+            self.record_camera_to_offset_time(
+                time.perf_counter() - self.active_frame_received_at
+            )
 
     # ------------------------------------------------------------------
     def setup_segmenter(self):
@@ -139,6 +189,10 @@ class SegLaneOffsetNode(TimedLaneOffsetNggNode):
             return
 
         self.palette = self.build_palette(self.segmenter.class_names)
+        # 조향 로직에 전달하는 palette와 화면 표시용 palette를 분리한다.
+        # 내부 palette는 실선/점선을 모두 흰색으로 합쳐야 하지만, 시각화에서는
+        # 클래스별 색을 유지해야 PIDNet-S의 실제 예측을 구분해서 볼 수 있다.
+        self.visualization_palette = self.segmenter.default_palette()
         missing = [
             name for name in self.segmenter.class_names
             if name not in CLASS_TO_COLOR and name != 'background'
@@ -196,6 +250,9 @@ class SegLaneOffsetNode(TimedLaneOffsetNggNode):
         이 메서드만 바뀌므로 warp_to_bev / make_white_mask / make_green_mask /
         publish_debug 는 손대지 않아도 그대로 동작한다.
         """
+        if self.debug_view:
+            cv2.imshow(RAW_CAMERA_WINDOW_NAME, frame)
+
         if self.segmenter is None:
             return super().segment_colors(frame)
 
@@ -214,20 +271,62 @@ class SegLaneOffsetNode(TimedLaneOffsetNggNode):
                 pred, (frame.shape[1], frame.shape[0]),
                 interpolation=cv2.INTER_NEAREST,
             )
+        self.show_segmentation_overlay(frame, pred)
         return self.palette[pred]
+
+    def show_segmentation_overlay(self, frame, pred):
+        """원본 위에 PIDNet-S 클래스 예측을 반투명 색으로 겹쳐 보여준다."""
+        if not self.debug_view or self.visualization_palette is None:
+            return
+
+        color_mask = self.visualization_palette[pred]
+        blended = cv2.addWeighted(
+            frame,
+            1.0 - SEGMENTATION_OVERLAY_ALPHA,
+            color_mask,
+            SEGMENTATION_OVERLAY_ALPHA,
+            0.0,
+        )
+
+        # background는 원본을 그대로 둬서 실제로 모델이 분류한 영역만 마스킹한다.
+        background_id = self.segmenter.name_to_id.get('background')
+        overlay = frame.copy()
+        if background_id is None:
+            overlay = blended
+        else:
+            foreground = pred != background_id
+            overlay[foreground] = blended[foreground]
+
+        cv2.imshow(SEGMENTATION_OVERLAY_WINDOW_NAME, overlay)
 
     def record_time(self, seconds):
         self.infer_times.append(seconds)
+
+    def record_camera_to_offset_time(self, seconds):
+        self.camera_to_offset_times.append(seconds)
         now = time.monotonic()
         if now - self.last_log_time < self.log_period_sec:
             return
-        times = np.array(self.infer_times)
+        infer_times = np.array(self.infer_times)
+        pipeline_times = np.array(self.camera_to_offset_times)
         self.infer_times = []
+        self.camera_to_offset_times = []
         self.last_log_time = now
-        self.get_logger().info(
-            f'추론 {1000 * times.mean():.1f}ms 평균 / '
-            f'{1000 * times.max():.1f}ms 최대 ({len(times)}프레임)'
-        )
+        parts = []
+        if len(infer_times):
+            parts.append(
+                f'1회 추론당 {1000 * infer_times.mean():.1f}ms 평균 / '
+                f'{1000 * infer_times.max():.1f}ms 최대'
+            )
+        if len(pipeline_times):
+            parts.append(
+                f'카메라수신→lane_offset '
+                f'{1000 * pipeline_times.mean():.1f}ms 평균 / '
+                f'{1000 * pipeline_times.max():.1f}ms 최대 '
+                f'({len(pipeline_times)}프레임)'
+            )
+        if parts:
+            self.get_logger().info('[PIPELINE] ' + '; '.join(parts))
 
 
 def main(args=None):

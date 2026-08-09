@@ -3,6 +3,7 @@ from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, LogI
 from launch.substitutions import LaunchConfiguration
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from ament_index_python.packages import get_package_share_directory
 from pathlib import Path
 
@@ -43,6 +44,7 @@ def make_lidar_action(context, *, sllidar_share):
                 'serial_port': port,
                 'serial_baudrate': LaunchConfiguration('lidar_baudrate').perform(context),
                 'frame_id': 'laser',
+                'scan_frequency': LaunchConfiguration('lidar_rate_hz').perform(context),
             }.items(),
         ),
     ]
@@ -57,11 +59,19 @@ def generate_launch_description():
             description='LiDAR port, or auto to select /dev/serial/by-id then ttyUSB',
         ),
         DeclareLaunchArgument('lidar_baudrate', default_value='115200'),
+        DeclareLaunchArgument('lidar_rate_hz', default_value='10.0'),
+        DeclareLaunchArgument('camera_rate_hz', default_value='30.0'),
+        DeclareLaunchArgument('arduino_command_rate_hz', default_value='30.0'),
         Node(
             package='sensor_topic',
             executable='camera_node',
             output='screen',
-            parameters=[str(share / 'config' / 'camera.yaml')],
+            parameters=[
+                str(share / 'config' / 'camera.yaml'),
+                {'fps': ParameterValue(
+                    LaunchConfiguration('camera_rate_hz'), value_type=float
+                )},
+            ],
         ),
         OpaqueFunction(
             function=make_lidar_action,
@@ -71,7 +81,13 @@ def generate_launch_description():
             package='sensor_topic',
             executable='arduino_communication_node',
             output='screen',
-            parameters=[{'port': 'auto'}],
+            parameters=[{
+                'port': 'auto',
+                'command_rate_hz': ParameterValue(
+                    LaunchConfiguration('arduino_command_rate_hz'),
+                    value_type=float,
+                ),
+            }],
         ),
         Node(
             package='sensor_topic',
