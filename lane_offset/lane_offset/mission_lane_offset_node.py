@@ -9,16 +9,15 @@
     x좌표(target_right_x)에 오도록 /lane_offset 을 발행한다.
 
 설계 요점(기존 노드와 다른 점):
-    1) 2차선의 기본 기준은 PIDNet ``lane_solid`` 후보 중 **가장 오른쪽
-       바깥 실선**이다. 보이지 않으면 중앙 점선을 대체 기준으로 사용한다.
-       1차선은 ``lane_solid`` 후보 중 가장 왼쪽 목표 실선을 사용한다.
+    1) 2차선은 초록 매트가 오른쪽에 붙은 흰 실선, 1차선은 연한 회색이
+       왼쪽에 붙은 흰 실선을 주행 기준으로 사용한다. 색상 근거가 없으면
+       중앙 점선을 대체 기준으로 사용한다.
     2) 조향에 쓰는 x는 실선 전체가 아니라 **차량과 y축으로 가장 가까운 부분**만
        사용한다. 실선은 커브에서 휘기 때문에, 전체 평균을 기준 x에 맞추려 하면
        먼 쪽 곡률에 끌려가 오히려 차선을 이탈할 수 있다. 그래서 화면 아래쪽
        근접 밴드(near band)의 픽셀만으로 x를 잰다.
-    3) 2차선은 ``lane_dashed``가 아닌 ``lane_solid`` 클래스만 후보로 만들고
-       가장 오른쪽 후보를 선택한다. 따라서 초록 매트 검증 없이 중앙 점선을
-       제외한다.
+    3) 차선 변경 중에는 시간 제한 없이 방향별 고정 조향을 유지하고, 목표
+       색상으로 검증된 흰 실선이 2프레임 연속 보이면 실선 제어로 넘어간다.
 
 좌표/부호 규약:
 
@@ -44,9 +43,14 @@ import numpy as np
 import rclpy
 from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
-from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import (
+    DurabilityPolicy,
+    HistoryPolicy,
+    QoSProfile,
+    ReliabilityPolicy,
+)
 from sensor_msgs.msg import Image
-from std_msgs.msg import Int16, Int64MultiArray
+from std_msgs.msg import Bool, Int16, Int64MultiArray
 
 import cv2
 
@@ -57,6 +61,7 @@ LANE_CYCLE_TOPIC = '/mission_lane/cycle'
 DEBUG_IMAGE_TOPIC = '/lane_offset/debug_image'
 LANE_INFO_TOPIC = '/lane_info'
 LANE_CHANGE_COMPLETE_TOPIC = '/lane_change_complete'
+MISSION_LANE_OFFSET_READY_TOPIC = '/mission_lane_offset/ready'
 
 DEFAULT_LANE_SEG = Path(__file__).resolve().parents[2] / 'lane_seg'
 CLASS_TO_COLOR = {
@@ -71,7 +76,6 @@ CLASS_TO_COLOR = {
 TARGET_LEFT_X = 100
 TARGET_CENTER_X_1LANE = 510
 LANE_CHANGE_STEER_OFFSET = 45
-LANE_CHANGE_MIN_STEER_DURATION_SEC = 0.5
 ################################################################
 
 
@@ -127,17 +131,16 @@ SMALL_COMPACT_MIN_ELONGATION = 2.0
 # 차가 정상 위치일 때 오른쪽 실선이 있어야 할 BEV 화면 x.
 # 기존 카메라 좌표 보정값을 유지한 값이므로, BEV 적용 후에는 디버그 화면의
 # right_x를 보고 다시 조정해야 한다.
-TARGET_RIGHT_X = 560
-# PIDNet lane_solid 중 가장 오른쪽 실선이 이 프레임 수만큼 연속으로 보일 때만
-# 중앙선 fallback에서 오른쪽 목표 실선 제어로 복귀한다.
+TARGET_RIGHT_X = 540
+# 초록 매트로 검증된 오른쪽 실선이 이 프레임 수만큼 연속으로 보일 때만
+# 중앙선 fallback 또는 차선 변경 고정 조향에서 목표 실선 제어로 복귀한다.
 RIGHT_TARGET_SOLID_STABLE_FRAMES = 2
-# 2->1 차선 변경 뒤 왼쪽 목표 실선은 빠르게 인식한다.
+# 연한 회색으로 검증된 왼쪽 목표 실선도 같은 프레임 수로 확인한다.
 LEFT_TARGET_SOLID_STABLE_FRAMES = 2
 # 오른쪽 실선이 안 보일 때 중앙 점선이 있어야 할 BEV 화면 x. 기본값은
 # TARGET_RIGHT_X - 차선 폭(약 190px)이며, 실제 BEV 디버그 화면에서 조정한다.
 TARGET_CENTER_X = 108
-# 중앙 점선 후보는 이 범위 안에서만 고른다. 초록 검증이 사라진 오른쪽 실선을
-# 중앙선으로 오인하지 않도록 탐색 폭을 제한한다.
+# 중앙 점선 후보는 이 범위 안에서만 골라 다른 흰색 물체를 오인하지 않게 한다.
 CENTER_SEARCH_HALF_WIDTH_PX = 150
 # 중앙선 fallback에서 한 프레임에 이보다 크게 x가 바뀌면 다른 흰색 물체를
 # 중앙선으로 오인한 것으로 보고 해당 측정을 버린다.
@@ -174,7 +177,7 @@ OFFSET_SMOOTHING_ALPHA = 1.0
 
 ######################## 디버그 시각화 ########################
 # launch 파일에서 덮어쓰지 않고 이 노드의 상수로 디버그 창 여부를 결정한다.
-DEBUG_VIEW = False
+DEBUG_VIEW = True
 WINDOW_NAME = 'mission_lane_offset_debug'
 WHITE_MASK_WINDOW_NAME = 'mission_lane_offset_white_mask'
 GREEN_MASK_WINDOW_NAME = 'mission_lane_offset_boundary_mask'
@@ -309,10 +312,6 @@ class MissionLaneOffsetNode(Node):
         self.declare_parameter('target_left_x', TARGET_LEFT_X)
         self.declare_parameter('target_center_x_1lane', TARGET_CENTER_X_1LANE)
         self.declare_parameter('lane_change_steer_offset', LANE_CHANGE_STEER_OFFSET)
-        self.declare_parameter(
-            'lane_change_min_steer_duration_sec',
-            LANE_CHANGE_MIN_STEER_DURATION_SEC,
-        )
         self.target_left_x = int(self.get_parameter('target_left_x').value)
         self.target_center_x_1lane = int(
             self.get_parameter('target_center_x_1lane').value
@@ -320,17 +319,8 @@ class MissionLaneOffsetNode(Node):
         self.lane_change_steer_offset = max(
             1, int(self.get_parameter('lane_change_steer_offset').value)
         )
-        self.lane_change_min_steer_duration_sec = max(
-            0.0,
-            float(
-                self.get_parameter(
-                    'lane_change_min_steer_duration_sec'
-                ).value
-            ),
-        )
         self.driving_mode = None
         self.lane_change_state = None
-        self.lane_change_started_ns = None
         self.lane_change_complete_pub = self.create_publisher(
             Int16, LANE_CHANGE_COMPLETE_TOPIC, 10
         )
@@ -340,6 +330,18 @@ class MissionLaneOffsetNode(Node):
             f'lane 1 targets left_x={self.target_left_x}'
         )
         self._setup_segmenter()
+        ready_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.ready_pub = self.create_publisher(
+            Bool, MISSION_LANE_OFFSET_READY_TOPIC, ready_qos
+        )
+        ready = Bool()
+        ready.data = True
+        self.ready_pub.publish(ready)
 
     def _setup_segmenter(self):
         lane_seg_root = str(self.get_parameter('lane_seg_root').value) or str(
@@ -480,10 +482,6 @@ class MissionLaneOffsetNode(Node):
                 self.target_center_x_1lane = int(parameter.value)
             elif parameter.name == 'lane_change_steer_offset':
                 self.lane_change_steer_offset = max(1, int(parameter.value))
-            elif parameter.name == 'lane_change_min_steer_duration_sec':
-                self.lane_change_min_steer_duration_sec = max(
-                    0.0, float(parameter.value)
-                )
         self.get_logger().info(
             'Params updated live: ' + ', '.join(f'{p.name}={p.value}' for p in params)
         )
@@ -520,10 +518,6 @@ class MissionLaneOffsetNode(Node):
             self.lane_change_state = '1->2'
         else:
             self.lane_change_state = None
-        self.lane_change_started_ns = (
-            self.get_clock().now().nanoseconds
-            if self.lane_change_state is not None else None
-        )
         self.last_line_x = None
         self.last_center_line_x = None
         self.active_control_line_kind = None
@@ -537,23 +531,21 @@ class MissionLaneOffsetNode(Node):
         if self.driving_mode == '1lane':
             return {
                 'side': 'left',
-                'color_name': 'lane_solid',
+                'color_name': 'light_gray',
                 'target_boundary_x': self.target_left_x,
                 'target_center_x': self.target_center_x_1lane,
                 'line_kind': 'LEFT',
                 'stable_frames': self.left_target_solid_stable_frames,
-                'stable_name': 'left target solid line',
-                'use_outer_solid_class': True,
+                'stable_name': 'light-gray-backed left solid line',
             }
         return {
             'side': 'right',
-            'color_name': 'lane_solid',
+            'color_name': 'green',
             'target_boundary_x': self.target_right_x,
             'target_center_x': self.target_center_x,
             'line_kind': 'RIGHT',
             'stable_frames': self.right_target_solid_stable_frames,
-            'stable_name': 'right outer solid line',
-            'use_outer_solid_class': True,
+            'stable_name': 'green-backed right solid line',
         }
 
     def handle_lane_change_detection(
@@ -561,16 +553,7 @@ class MissionLaneOffsetNode(Node):
     ):
         if self.lane_change_state is None:
             return False
-        elapsed_sec = self.lane_change_elapsed_sec()
-        minimum_steer_complete = (
-            elapsed_sec >= self.lane_change_min_steer_duration_sec
-        )
-        if not minimum_steer_complete:
-            # 첫 0.5초 동안 본 목적 실선은 연속 검출 횟수에 포함하지 않는다.
-            self.boundary_stable_count = 0
         boundary_stable = (
-            minimum_steer_complete
-            and
             boundary_x is not None
             and self.boundary_stable_count >= spec['stable_frames']
         )
@@ -586,14 +569,8 @@ class MissionLaneOffsetNode(Node):
             self.publish_offset(self.last_offset)
             self.publish_debug(
                 msg, bev,
-                (
-                    f'CHANGING {self.lane_change_state} HARDCODED '
-                    f'({elapsed_sec:.2f}/'
-                    f'{self.lane_change_min_steer_duration_sec:.2f}s)'
-                    if not minimum_steer_complete else
-                    f'CHANGING {self.lane_change_state} '
-                    f'({self.boundary_stable_count}/{spec["stable_frames"]})'
-                ),
+                f'CHANGING {self.lane_change_state} HARDCODED UNTIL COLOR '
+                f'({self.boundary_stable_count}/{spec["stable_frames"]})',
                 boundary_mask, None, boundary_mode,
                 raw_offset=self.last_offset,
                 target_x=spec['target_boundary_x'],
@@ -602,28 +579,16 @@ class MissionLaneOffsetNode(Node):
             return True
         completed_transition = self.lane_change_state
         self.lane_change_state = None
-        self.lane_change_started_ns = None
         complete_msg = Int16()
         complete_msg.data = 1 if self.driving_mode == '1lane' else 2
         self.lane_change_complete_pub.publish(complete_msg)
         self.get_logger().info(
             f'Lane change {completed_transition} complete: '
-            f'{spec["side"]} target solid line acquired for '
+            f'{spec["stable_name"]} acquired for '
             f'{self.boundary_stable_count} consecutive frames at '
             f'x={boundary_x:.1f}'
         )
         return False
-
-    def lane_change_elapsed_sec(self):
-        if self.lane_change_started_ns is None:
-            return 0.0
-        return max(
-            0.0,
-            (
-                self.get_clock().now().nanoseconds
-                - self.lane_change_started_ns
-            ) / 1_000_000_000.0,
-        )
 
     def image_callback(self, msg):
         if self.driving_mode is None:
@@ -643,35 +608,14 @@ class MissionLaneOffsetNode(Node):
         bev = self.warp_to_bev(segmented)
         white_mask = self.make_white_mask(bev)
         spec = self.lane_control_spec()
-        if spec['use_outer_solid_class']:
-            label_bev = self.warp_to_bev(self.last_prediction)
-            boundary_mask = self.make_lane_solid_mask(label_bev)
-        else:
-            boundary_mask = self.make_class_color_mask(bev, spec['color_name'])
+        boundary_mask = self.make_class_color_mask(bev, spec['color_name'])
         self.show_mask_windows(white_mask, boundary_mask)
 
-        hardcoded_change_active = (
-            self.lane_change_state is not None
-            and self.lane_change_elapsed_sec()
-            < self.lane_change_min_steer_duration_sec
+        primary_mask, primary_x, primary_mode, primary_reason = (
+            self.find_boundary_solid_line(
+                white_mask, boundary_mask, spec['side']
+            )
         )
-        if hardcoded_change_active:
-            primary_mask = None
-            primary_x = None
-            primary_mode = 'none'
-            primary_reason = 'minimum hardcoded lane-change interval'
-        elif spec['use_outer_solid_class']:
-            primary_mask, primary_x, primary_mode, primary_reason = (
-                self.find_boundary_solid_line(
-                    boundary_mask, None, spec['side']
-                )
-            )
-        else:
-            primary_mask, primary_x, primary_mode, primary_reason = (
-                self.find_boundary_solid_line(
-                    white_mask, boundary_mask, spec['side']
-                )
-            )
         if primary_x is None:
             self.boundary_stable_count = 0
         else:

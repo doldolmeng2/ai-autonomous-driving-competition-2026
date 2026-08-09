@@ -23,6 +23,7 @@ setup(
             'timed_lane_main_node = lane_main.timed_lane_main_node:main',
             'mission_lane_main_node = lane_main.mission_lane_main_node:main',
             'traffic_light_yolo_node = lane_main.traffic_light_yolo_node:main',
+            'lane_startup_gate = lane_main.startup_gate_node:main',
         ],
     },
 )

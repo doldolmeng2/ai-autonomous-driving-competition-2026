@@ -1,8 +1,10 @@
 """Publish simple motion targets for testing drive_control_node.
 
 This test never opens the Arduino serial port and never publishes raw motor
-PWM. It publishes [target steering angle, drive PWM] to /motor_control so the
-unmodified drive_control_node performs the steering conversion.
+PWM. It publishes [target steering angle, drive PWM, steering enabled] to
+/motor_control. Straight mode assumes the wheel is already centered and keeps
+the steering motor disabled; turning modes use drive_control_node's closed-loop
+steering conversion.
 """
 
 import argparse
@@ -120,16 +122,32 @@ class DriveControlMotionTest(Node):
             10,
         )
 
-    def publish_target(self, steer_angle_deg, drive_pwm):
+    def publish_target(
+        self, steer_angle_deg, drive_pwm, steering_enabled=True
+    ):
         message = Int16MultiArray()
-        message.data = [int(steer_angle_deg), int(drive_pwm)]
+        message.data = [
+            int(steer_angle_deg),
+            int(drive_pwm),
+            1 if steering_enabled else 0,
+        ]
         self.publisher.publish(message)
 
-    def hold_target(self, steer_angle_deg, drive_pwm, duration_sec):
+    def hold_target(
+        self,
+        steer_angle_deg,
+        drive_pwm,
+        duration_sec,
+        steering_enabled=True,
+    ):
         deadline = time.monotonic() + duration_sec
         period = 1.0 / COMMAND_RATE_HZ
         while rclpy.ok() and time.monotonic() < deadline:
-            self.publish_target(steer_angle_deg, drive_pwm)
+            self.publish_target(
+                steer_angle_deg,
+                drive_pwm,
+                steering_enabled=steering_enabled,
+            )
             remaining = deadline - time.monotonic()
             rclpy.spin_once(
                 self,
@@ -140,6 +158,18 @@ class DriveControlMotionTest(Node):
         self.hold_target(0, 0, duration_sec)
         for _ in range(5):
             self.publish_target(0, 0)
+            rclpy.spin_once(self, timeout_sec=0.02)
+
+    def straight_stop(self, duration_sec=0.5):
+        """Stop drive without energizing the already-centered steering."""
+        self.hold_target(
+            0,
+            0,
+            duration_sec,
+            steering_enabled=False,
+        )
+        for _ in range(5):
+            self.publish_target(0, 0, steering_enabled=False)
             rclpy.spin_once(self, timeout_sec=0.02)
 
     def wait_for_drive_control(self, timeout_sec=3.0):
@@ -165,7 +195,12 @@ def run_test_motion(node, test_args):
             f'{test_args.drive_sec:.2f}초',
             flush=True,
         )
-        node.hold_target(angle, test_args.drive_pwm, test_args.drive_sec)
+        node.hold_target(
+            angle,
+            test_args.drive_pwm,
+            test_args.drive_sec,
+            steering_enabled=test_args.motion != 'straight',
+        )
         return
 
     print(
@@ -232,26 +267,42 @@ def main(args=None):
             '- Arduino 통신 노드와 drive_control_node가 실행 중이어야 합니다.\n'
             '- 조이스틱/자율주행 등 다른 /motor_control 발행 노드는 종료하세요.\n'
             f'- 동작={motion_description}, 주행 PWM={test_args.drive_pwm}, '
-            f'좌회전 조향각=-{test_args.steer_angle}도\n',
+            f'좌회전 조향각=-{test_args.steer_angle}도\n'
+            + (
+                '- straight 모드는 현재 조향이 0도라고 가정하고 '
+                '조향 모터 출력을 끕니다.\n'
+                if test_args.motion == 'straight' else ''
+            ),
             flush=True,
         )
 
-        print('시험 전 중앙 조향 및 정지', flush=True)
-        node.center_and_stop(test_args.center_sec)
+        if test_args.motion == 'straight':
+            print('현재 조향이 0도로 정렬되어 있다고 가정합니다.', flush=True)
+            node.straight_stop()
+        else:
+            print('시험 전 중앙 조향 및 정지', flush=True)
+            node.center_and_stop(test_args.center_sec)
         countdown(test_args.countdown_sec)
 
         run_test_motion(node, test_args)
 
-        print('정지 및 중앙 조향 복귀', flush=True)
-        node.center_and_stop(test_args.center_sec)
+        if test_args.motion == 'straight':
+            print('정지', flush=True)
+            node.straight_stop()
+        else:
+            print('정지 및 중앙 조향 복귀', flush=True)
+            node.center_and_stop(test_args.center_sec)
         print('테스트 완료', flush=True)
     except KeyboardInterrupt:
-        print('\n사용자 중단: 정지 및 중앙 복귀 명령을 보냅니다.', flush=True)
+        print('\n사용자 중단: 정지 명령을 보냅니다.', flush=True)
     except RuntimeError as exc:
         print(f'오류: {exc}', file=sys.stderr, flush=True)
         return_code = 1
     finally:
-        node.center_and_stop(test_args.center_sec)
+        if test_args.motion == 'straight':
+            node.straight_stop()
+        else:
+            node.center_and_stop(test_args.center_sec)
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

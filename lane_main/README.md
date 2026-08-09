@@ -25,8 +25,13 @@ ros2 launch lane_main timed_lane_main.launch.py
 ros2 launch lane_main mission_lane_main.launch.py
 ```
 
-미션 launch는 메인 노드와 PIDNet 디버그 창을 기본으로 표시하지 않는다. 필요할
-때는 `debug_view:=true`를 지정한다. `/traffic_light_state`의 형식은
+두 실차 launch는 센서와 추론 노드를 먼저 시작한다. PIDNet/YOLO warm-up 완료와
+`/camera/low/image_raw`, `/camera/high/image_raw`, `/scan`의 실제 메시지 수신을
+모두 확인하면 터미널에 Enter 입력 안내를 표시한다. Enter 전에는 메인 주행
+제어와 `drive_control_node`를 시작하지 않는다.
+
+미션 launch는 메인 노드와 PIDNet 디버그 창을 기본으로 표시한다. 끄려면
+`debug_view:=false`를 지정한다. `/traffic_light_state`의 형식은
 `std_msgs/Int16MultiArray [state, bbox_width_px, bbox_height_px]`이며 미검출 bbox는
 `0, 0`이다. `red_light` bbox의 가로와 세로가 모두 `100px` 이상이면 기존 정지선
 검출 없이 정지하고, 정지 후 `green_light`를 받으면 출발한다. 미션 메인 노드는

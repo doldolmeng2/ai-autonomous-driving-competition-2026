@@ -30,7 +30,7 @@ MAX_STEER = 45
 DRIVING_MODE = '2lane'
 # LiDAR 각도: 후진 0도, 오른쪽 +90도, 왼쪽 -90도, 전진 +/-180도.
 # 2차선은 왼쪽(-100~-90도), 1차선은 오른쪽(+90~+100도)에서
-# 지정 거리 이내 물체가 CLOSE로 잡히면 1초 뒤 차선을 변경한다.
+# 지정 거리 이내 물체가 CLOSE로 잡힌 뒤 CLEAR가 확인되면 차선을 변경한다.
 LIDAR_RIGHT_ANGLE_MIN_DEG = 90.0
 LIDAR_RIGHT_ANGLE_MAX_DEG = 100.0
 LIDAR_LEFT_ANGLE_MIN_DEG = -100.0
@@ -39,8 +39,6 @@ LIDAR_OVERTAKE_MAX_DISTANCE_M = 1.0
 LIDAR_OVERTAKE_CLEAR_DISTANCE_M = 1.2
 LIDAR_DETECT_CONFIRM_SCANS = 3
 LIDAR_CLEAR_CONFIRM_SCANS = 3
-# CLOSE가 한 번 감지되면 이 시간 뒤에 바로 차선을 변경한다.
-LIDAR_CLOSE_LANE_CHANGE_DELAY_SEC = 1.0
 # 한 번의 노드 실행에서 각 방향(1->2, 2->1)으로 허용할 최대 변경 횟수.
 LANE_CHANGE_MAX_PER_DIRECTION = 1
 ##############################################################
@@ -48,7 +46,7 @@ LANE_CHANGE_MAX_PER_DIRECTION = 1
 
 
 ##################### 신호등 관련 파라미터 ######################
-DEBUG_VIEW = False
+DEBUG_VIEW = True
 TRAFFIC_DEBUG_WINDOW_NAME = 'mission_lane_traffic_light'
 LIDAR_DEBUG_WINDOW_NAME = 'mission_lane_lidar_debug'
 LIDAR_DEBUG_IMAGE_SIZE = 640
@@ -108,10 +106,6 @@ class MissionLaneMainNode(Node):
         )
         self.declare_parameter(
             'lidar_clear_confirm_scans', LIDAR_CLEAR_CONFIRM_SCANS
-        )
-        self.declare_parameter(
-            'lidar_close_lane_change_delay_sec',
-            LIDAR_CLOSE_LANE_CHANGE_DELAY_SEC,
         )
         self.declare_parameter(
             'lane_change_max_per_direction',
@@ -175,12 +169,6 @@ class MissionLaneMainNode(Node):
         )
         self.lidar_clear_confirm_scans = max(
             1, int(self.get_parameter('lidar_clear_confirm_scans').value)
-        )
-        self.lidar_close_lane_change_delay_sec = max(
-            0.0,
-            float(
-                self.get_parameter('lidar_close_lane_change_delay_sec').value
-            ),
         )
         self.lane_change_max_per_direction = max(
             0,
@@ -250,7 +238,6 @@ class MissionLaneMainNode(Node):
         self.green_straight_deadline_ns = None
         self.last_lane_offset = None
         self.lane_change_armed = False
-        self.lane_change_deadline_ns = None
         self.detect_sample_count = 0
         self.clear_sample_count = 0
         self.lidar_object_detected = False
@@ -267,7 +254,6 @@ class MissionLaneMainNode(Node):
         # 주기적으로 lane_info를 발행한다.
         self.create_timer(0.2, self.publish_lane_info)
         self.create_timer(0.05, self.update_green_straight_mode)
-        self.create_timer(0.05, self.update_lane_change_timer)
 
         self.get_logger().info(
             f'Subscribing {HIGH_IMAGE_TOPIC}, {TRAFFIC_LIGHT_STATE_TOPIC}, '
@@ -319,7 +305,7 @@ class MissionLaneMainNode(Node):
             and not self.red_stop_active
         ):
             self.red_stop_active = True
-            self.reset_lane_change_delay()
+            self.reset_lane_change_sequence()
             self.cancel_green_straight_mode()
             self.publish_motor_command(0, 0)
             self.get_logger().info(
@@ -383,16 +369,16 @@ class MissionLaneMainNode(Node):
             return self.lidar_left_angle_min_deg, self.lidar_left_angle_max_deg
         return self.lidar_right_angle_min_deg, self.lidar_right_angle_max_deg
 
-    def update_lane_change(self, close, _clear):
-        """Latch the first CLOSE observation and change lanes one second later."""
+    def update_lane_change(self, close, clear):
+        """Change lanes only after observing CLOSE followed by CLEAR."""
         if self.red_stop_active:
-            self.reset_lane_change_delay()
+            self.reset_lane_change_sequence()
             return False
 
         if self.pending_lane_change_target is not None:
             # 초 단위 쿨다운 대신, offset 노드가 목표 차선의 색상 경계
             # 흰 실선을 확인할 때까지 다음 차선 변경 판정을 잠근다.
-            self.reset_lane_change_delay()
+            self.reset_lane_change_sequence()
             return False
 
         transition = (
@@ -400,60 +386,50 @@ class MissionLaneMainNode(Node):
             1 if self.lane_number == 2 else 2,
         )
         if not self.lane_change_direction_available(transition):
-            self.reset_lane_change_delay()
+            self.reset_lane_change_sequence()
             return False
 
-        if close and self.lane_change_deadline_ns is None:
+        if not self.lane_change_armed:
+            if not close:
+                return False
             self.lane_change_armed = True
-            self.lane_change_deadline_ns = (
-                self.get_clock().now().nanoseconds
-                + int(self.lidar_close_lane_change_delay_sec * 1_000_000_000)
-            )
+            self.clear_sample_count = 0
             sector_min, sector_max = self.active_lidar_sector_deg()
             self.get_logger().info(
                 f'{self.driving_mode}: LiDAR CLOSE in '
                 f'{sector_min:+.0f}..{sector_max:+.0f} deg within '
-                f'{self.lidar_overtake_max_distance_m:.2f} m; changing lane in '
-                f'{self.lidar_close_lane_change_delay_sec:.1f} s'
+                f'{self.lidar_overtake_max_distance_m:.2f} m; '
+                'waiting for CLEAR'
             )
-        return False
-
-    def update_lane_change_timer(self):
-        if self.lane_change_deadline_ns is None:
-            return False
-        if self.red_stop_active:
-            self.reset_lane_change_delay()
-            return False
-        if self.get_clock().now().nanoseconds < self.lane_change_deadline_ns:
-            return False
-        if self.pending_lane_change_target is not None:
-            self.reset_lane_change_delay()
             return False
 
-        transition = (
-            self.lane_number,
-            1 if self.lane_number == 2 else 2,
-        )
-        if not self.lane_change_direction_available(transition):
-            self.reset_lane_change_delay()
+        if close:
+            self.clear_sample_count = 0
+            return False
+        if not clear:
+            self.clear_sample_count = 0
+            return False
+
+        self.clear_sample_count += 1
+        if self.clear_sample_count < self.lidar_clear_confirm_scans:
             return False
 
         previous_mode = self.driving_mode
         self.lane_number = transition[1]
         self.lane_change_counts[transition] += 1
         self.pending_lane_change_target = self.lane_number
-        self.reset_lane_change_delay()
+        confirmed_clear_scans = self.clear_sample_count
+        self.reset_lane_change_sequence()
         self.publish_lane_info()
         self.get_logger().info(
-            f'Lane change trigger: {self.lidar_close_lane_change_delay_sec:.1f} s '
-            'elapsed after LiDAR CLOSE; '
+            f'Lane change trigger: LiDAR CLOSE followed by '
+            f'{confirmed_clear_scans} CLEAR scans; '
             f'{previous_mode} -> {self.driving_mode}'
         )
         return True
 
-    def reset_lane_change_delay(self):
+    def reset_lane_change_sequence(self):
         self.lane_change_armed = False
-        self.lane_change_deadline_ns = None
         self.detect_sample_count = 0
         self.clear_sample_count = 0
 
@@ -475,7 +451,7 @@ class MissionLaneMainNode(Node):
         if completed_lane != self.pending_lane_change_target:
             return
         self.pending_lane_change_target = None
-        self.reset_lane_change_delay()
+        self.reset_lane_change_sequence()
         self.get_logger().info(
             f'Lane {completed_lane} boundary line acquired; '
             'next lane-change detection unlocked'

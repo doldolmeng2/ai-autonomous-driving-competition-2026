@@ -39,7 +39,7 @@ constexpr unsigned long ECHO_TIMEOUT_US = 20000;
 constexpr unsigned long SENSOR_GUARD_US = 3000;
 // 실차 측정 후 이 두 시간만 조정한다.
 constexpr unsigned long LEFT_END_TIME_MS = 2000;
-constexpr unsigned long LEFT_TO_CENTER_TIME_MS = 450;
+constexpr unsigned long LEFT_TO_CENTER_TIME_MS = 480;
 constexpr unsigned long STEER_SETTLE_TIME_MS = 300;
 
 

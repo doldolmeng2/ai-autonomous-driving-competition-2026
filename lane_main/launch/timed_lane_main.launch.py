@@ -16,6 +16,7 @@ lane_main / drive_control 은 그대로다. 인식 방식만 바뀐다.
 
 """
 
+import threading
 from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
@@ -25,7 +26,9 @@ from launch.actions import (
     EmitEvent,
     IncludeLaunchDescription,
     LogInfo,
+    OpaqueFunction,
     RegisterEventHandler,
+    TimerAction,
 )
 from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
@@ -43,13 +46,44 @@ DEFAULT_MODEL_PATH = LANE_SEG_ROOT / 'models' / 'lane_pidnet_s.pt'
 DEFAULT_DATASET_INFO = LANE_SEG_ROOT / 'models' / 'dataset_info.json'
 
 
-def start_after_readiness(actions):
+def start_after_gate(actions):
+    enter_pressed = threading.Event()
+    input_failed = []
+
+    def read_enter():
+        try:
+            input(
+                '\n[READY] 센서 입력과 PIDNet warm-up이 완료됐습니다.\n'
+                '주행을 시작하려면 Enter 키를 누르세요: '
+            )
+        except (EOFError, KeyboardInterrupt) as error:
+            input_failed.append(error)
+        finally:
+            enter_pressed.set()
+
+    def poll_enter(_context):
+        if not enter_pressed.is_set():
+            return [TimerAction(
+                period=0.1,
+                actions=[OpaqueFunction(function=poll_enter)],
+            )]
+        if input_failed:
+            return [EmitEvent(Shutdown(reason='Enter input unavailable'))]
+        return [LogInfo(msg='Enter received; starting timed lane driving'), *actions]
+
+    def begin_enter_wait(_context):
+        threading.Thread(target=read_enter, daemon=True).start()
+        return [TimerAction(
+            period=0.1,
+            actions=[OpaqueFunction(function=poll_enter)],
+        )]
+
     def handle_exit(event, _context):
         if event.returncode == 0:
-            return [LogInfo(msg='Sensors ready; starting seg lane nodes'), *actions]
+            return [OpaqueFunction(function=begin_enter_wait)]
         return [
-            LogInfo(msg='ERROR: Sensor readiness check failed; seg lane will not start'),
-            EmitEvent(event=Shutdown(reason='Sensor readiness check failed')),
+            LogInfo(msg='ERROR: Startup gate failed; timed lane will not start'),
+            EmitEvent(event=Shutdown(reason='Startup gate failed')),
         ]
 
     return handle_exit
@@ -86,19 +120,24 @@ def generate_launch_description():
         ),
     ]
 
-    readiness = Node(
-        package='sensor_topic',
-        executable='sensor_readiness_node',
+    startup_gate = Node(
+        package='lane_main',
+        executable='lane_startup_gate',
+        name='timed_lane_startup_gate',
         output='screen',
         parameters=[{
-            'required_topics': [
+            'sensor_topics': [
                 '/scan',
                 '/camera/high/image_raw',
+                '/camera/low/image_raw',
+            ],
+            'inference_ready_topics': [
+                '/seg_lane_offset/ready',
             ],
         }],
     )
 
-    application_actions = [
+    warmup_actions = [
         Node(
             package='lane_offset',
             executable='seg_lane_offset_node',
@@ -115,6 +154,9 @@ def generate_launch_description():
                 'debug_view': LaunchConfiguration('debug_view'),
             }],
         ),
+    ]
+
+    driving_actions = [
         Node(
             package='lane_main',
             executable='timed_lane_main_node',
@@ -148,8 +190,9 @@ def generate_launch_description():
             }.items(),
         ),
         RegisterEventHandler(OnProcessExit(
-            target_action=readiness,
-            on_exit=start_after_readiness(application_actions),
+            target_action=startup_gate,
+            on_exit=start_after_gate(driving_actions),
         )),
-        readiness,
+        *warmup_actions,
+        startup_gate,
     ])

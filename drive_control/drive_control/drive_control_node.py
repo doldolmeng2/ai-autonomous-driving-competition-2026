@@ -14,7 +14,7 @@ ARDUINO_COMMAND_TOPIC = '/arduino/motor_command'
 STEERING_RAW_TOPIC = '/arduino/steering_raw'
 STEERING_CALIBRATION_REQUEST_TOPIC = '/steering/calibrate_center'
 STEERING_CALIBRATION_STATUS_TOPIC = '/steering/calibration'
-STEERING_CALIBRATION_HALF_SPAN = 100
+STEERING_CALIBRATION_HALF_SPAN = 80
 COMMAND_RATE = 20.0
 INPUT_TIMEOUT = 0.5
 STEERING_FEEDBACK_TIMEOUT = 0.5
@@ -23,9 +23,9 @@ MAX_DRIVE_PWM = 255
 STEER_PWM = 150
 STEER_MAX_ANGLE_DEG = 45.0
 STEER_ANGLE_TOLERANCE_DEG = 1.0
-STEER_RAW_LEFT = 550
+STEER_RAW_LEFT = 560
 STEER_RAW_CENTER = 480
-STEER_RAW_RIGHT = 410
+STEER_RAW_RIGHT = 400
 STEER_PID_KP = 7.5
 STEER_PID_KI = 0.0
 STEER_PID_KD = 0.8
@@ -113,8 +113,8 @@ class DriveControlNode(Node):
             0.0,
             float(self.get_parameter('steer_angle_tolerance_deg').value),
         )
-        # Single source of truth for steering calibration. Change only the
-        # STEER_RAW_* constants at the top of this file.
+        # 첫 조향 피드백을 받기 전까지만 사용하는 안전 기본값이다. 첫 유효
+        # 가변저항값을 중앙으로 잡으면 center +/- 80으로 자동 교체된다.
         self.steer_raw_left = STEER_RAW_LEFT
         self.steer_raw_center = STEER_RAW_CENTER
         self.steer_raw_right = STEER_RAW_RIGHT
@@ -166,7 +166,7 @@ class DriveControlNode(Node):
             > self.steer_raw_right
         ):
             self.get_logger().warn(
-                'Invalid steering raw calibration; using 550/480/40'
+                'Invalid steering raw calibration; using 560/480/400'
             )
             self.steer_raw_left = STEER_RAW_LEFT
             self.steer_raw_center = STEER_RAW_CENTER
@@ -179,6 +179,7 @@ class DriveControlNode(Node):
         self.target_steer_angle_deg = 0.0
         self.steer_angle_deg = 0.0
         self.steer_raw_value = None
+        self.initial_steering_center_captured = False
         self.steer_angle_velocity_deg_per_sec = 0.0
         self.pid_integral_error = 0.0
         self.last_pid_update_time = None
@@ -253,6 +254,15 @@ class DriveControlNode(Node):
         raw_value = int(msg.data)
         if not 0 <= raw_value <= 1023:
             return
+        if not self.initial_steering_center_captured:
+            # Arduino의 시간 기반 조향 초기화가 끝난 뒤 처음 올라온 A1 값을
+            # 실제 직진 중앙으로 사용한다. 한 번만 설정하며 이후 피드백은
+            # 각도 계산에만 사용한다.
+            self.initial_steering_center_captured = True
+            self.apply_steering_center(
+                raw_value,
+                source='initial steering feedback',
+            )
         now = self.get_clock().now()
         next_angle = self.raw_to_steer_angle(raw_value)
         if self.last_steering_feedback_time is not None:
@@ -295,7 +305,13 @@ class DriveControlNode(Node):
             )
             return
 
-        center = int(self.steer_raw_value)
+        self.apply_steering_center(
+            int(self.steer_raw_value),
+            source='manual calibration request',
+        )
+
+    def apply_steering_center(self, center, source):
+        """Set zero steering and its symmetric raw limits around ``center``."""
         right = center - STEERING_CALIBRATION_HALF_SPAN
         left = center + STEERING_CALIBRATION_HALF_SPAN
         if right < 0 or left > 1023:
@@ -303,7 +319,7 @@ class DriveControlNode(Node):
                 f'Center calibration rejected: raw center {center} cannot '
                 f'use +/-{STEERING_CALIBRATION_HALF_SPAN}'
             )
-            return
+            return False
 
         self.steer_raw_left = left
         self.steer_raw_center = center
@@ -317,9 +333,10 @@ class DriveControlNode(Node):
         status.data = [left, center, right]
         self.calibration_status_publisher.publish(status)
         self.get_logger().info(
-            'Steering center calibrated from current wheel position: '
+            f'Steering center calibrated from {source}: '
             f'raw left/center/right={left}/{center}/{right}'
         )
+        return True
 
     def timer_callback(self):
         now = self.get_clock().now()

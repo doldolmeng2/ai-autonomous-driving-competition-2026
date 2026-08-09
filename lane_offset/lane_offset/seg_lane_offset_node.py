@@ -36,6 +36,13 @@ from pathlib import Path
 
 import numpy as np
 import rclpy
+from rclpy.qos import (
+    DurabilityPolicy,
+    HistoryPolicy,
+    QoSProfile,
+    ReliabilityPolicy,
+)
+from std_msgs.msg import Bool
 
 import cv2
 
@@ -67,6 +74,7 @@ SEGMENTATION_OVERLAY_WINDOW_NAME = 'PIDNet-S Segmentation Overlay'
 SEGMENTATION_OVERLAY_ALPHA = 0.55
 PROCESSING_RATE_HZ = 30.0
 LATENCY_LOG_PERIOD_SEC = 1.0
+SEG_LANE_OFFSET_READY_TOPIC = '/seg_lane_offset/ready'
 
 DEFAULT_PROJECT_ROOT = Path(
     '/home/hailab/osy/260801/ai-autonomous-driving-competition-2026'
@@ -120,6 +128,18 @@ class SegLaneOffsetNode(TimedLaneOffsetNggNode):
         self.active_frame_received_at = None
 
         self.setup_segmenter()
+        ready_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.ready_pub = self.create_publisher(
+            Bool, SEG_LANE_OFFSET_READY_TOPIC, ready_qos
+        )
+        ready = Bool()
+        ready.data = True
+        self.ready_pub.publish(ready)
         self.processing_timer = self.create_timer(
             1.0 / self.processing_rate_hz,
             self.process_latest_frame,

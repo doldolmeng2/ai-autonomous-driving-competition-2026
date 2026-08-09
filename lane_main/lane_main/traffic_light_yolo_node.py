@@ -9,13 +9,19 @@ import onnxruntime as ort
 import rclpy
 import torch
 from rclpy.node import Node
-from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import (
+    DurabilityPolicy,
+    HistoryPolicy,
+    QoSProfile,
+    ReliabilityPolicy,
+)
 from sensor_msgs.msg import Image
-from std_msgs.msg import Int16MultiArray
+from std_msgs.msg import Bool, Int16MultiArray
 
 
 IMAGE_TOPIC = '/camera/low/image_raw'
 TRAFFIC_LIGHT_STATE_TOPIC = '/traffic_light_state'
+TRAFFIC_LIGHT_READY_TOPIC = '/traffic_light_yolo/ready'
 
 STATE_RED_LIGHT = 0
 STATE_GREEN_LIGHT = 1
@@ -85,9 +91,21 @@ class TrafficLightYoloNode(Node):
         self.state_pub = self.create_publisher(
             Int16MultiArray, self.state_topic, 10
         )
+        ready_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.ready_pub = self.create_publisher(
+            Bool, TRAFFIC_LIGHT_READY_TOPIC, ready_qos
+        )
         self.create_subscription(Image, self.image_topic, self.image_callback, qos)
         self.frame_count = 0
         self.last_state = None
+        ready = Bool()
+        ready.data = True
+        self.ready_pub.publish(ready)
 
         self.get_logger().info(
             f'YOLO traffic light ready: model={self.model_path}, '
