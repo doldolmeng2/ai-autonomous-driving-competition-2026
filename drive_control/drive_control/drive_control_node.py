@@ -26,9 +26,20 @@ STEER_ANGLE_TOLERANCE_DEG = 1.0
 STEER_RAW_LEFT = 560
 STEER_RAW_CENTER = 480
 STEER_RAW_RIGHT = 400
-STEER_PID_KP = 7.5
-STEER_PID_KI = 0.0
-STEER_PID_KD = 0.8
+# 기존 조향 PID는 시간주행 프로파일로 보존한다.
+TIMED_STEER_PID_KP = 6.5
+TIMED_STEER_PID_KI = 0.0
+TIMED_STEER_PID_KD = 0.8
+
+# 미션주행 조향 PID. 시간주행과 독립적으로 이 세 값만 조정할 수 있다.
+MISSION_STEER_PID_KP = 6.5
+MISSION_STEER_PID_KI = 0.0
+MISSION_STEER_PID_KD = 0.8
+
+# 기존 코드에서 이 이름을 import하는 경우를 위한 시간주행 호환 별칭.
+STEER_PID_KP = TIMED_STEER_PID_KP
+STEER_PID_KI = TIMED_STEER_PID_KI
+STEER_PID_KD = TIMED_STEER_PID_KD
 STEER_PID_INTEGRAL_LIMIT_PWM = 30.0
 STEER_PID_DERIVATIVE_FILTER_ALPHA = 0.25
 STEER_MIN_PWM = 40
@@ -39,6 +50,34 @@ STEER_MIN_PWM = 40
 PARKING_STEER_PID_KP = 4.0
 PARKING_STEER_PID_KI = 0.0
 PARKING_STEER_PID_KD = 0.0
+
+
+def steer_pid_gains(profile):
+    """Return the normalized profile name and its default PID gains."""
+    normalized = str(profile).strip().lower()
+    profiles = {
+        'timed': (
+            TIMED_STEER_PID_KP,
+            TIMED_STEER_PID_KI,
+            TIMED_STEER_PID_KD,
+        ),
+        'mission': (
+            MISSION_STEER_PID_KP,
+            MISSION_STEER_PID_KI,
+            MISSION_STEER_PID_KD,
+        ),
+        'parking': (
+            PARKING_STEER_PID_KP,
+            PARKING_STEER_PID_KI,
+            PARKING_STEER_PID_KD,
+        ),
+    }
+    if normalized not in profiles:
+        raise ValueError(
+            f"Unknown steer_pid_profile='{profile}'; expected "
+            'timed, mission, or parking'
+        )
+    return normalized, profiles[normalized]
 
 
 class DriveControlNode(Node):
@@ -64,9 +103,12 @@ class DriveControlNode(Node):
             'steer_angle_tolerance_deg',
             STEER_ANGLE_TOLERANCE_DEG,
         )
-        self.declare_parameter('steer_pid_kp', STEER_PID_KP)
-        self.declare_parameter('steer_pid_ki', STEER_PID_KI)
-        self.declare_parameter('steer_pid_kd', STEER_PID_KD)
+        self.declare_parameter('steer_pid_profile', 'timed')
+        # 음수 기본값은 "프로파일 기본값 사용"을 뜻한다. 0 이상의 값을
+        # 전달하면 선택된 프로파일의 해당 gain만 명시적으로 덮어쓴다.
+        self.declare_parameter('steer_pid_kp', -1.0)
+        self.declare_parameter('steer_pid_ki', -1.0)
+        self.declare_parameter('steer_pid_kd', -1.0)
         self.declare_parameter(
             'steer_pid_integral_limit_pwm',
             STEER_PID_INTEGRAL_LIMIT_PWM,
@@ -118,14 +160,27 @@ class DriveControlNode(Node):
         self.steer_raw_left = STEER_RAW_LEFT
         self.steer_raw_center = STEER_RAW_CENTER
         self.steer_raw_right = STEER_RAW_RIGHT
-        self.steer_pid_kp = max(
-            0.0, float(self.get_parameter('steer_pid_kp').value)
+        requested_profile = str(
+            self.get_parameter('steer_pid_profile').value
         )
-        self.steer_pid_ki = max(
-            0.0, float(self.get_parameter('steer_pid_ki').value)
+        if self.parking_mode:
+            requested_profile = 'parking'
+        try:
+            self.steer_pid_profile, profile_gains = steer_pid_gains(
+                requested_profile
+            )
+        except ValueError as error:
+            self.get_logger().error(str(error))
+            raise
+
+        gain_parameters = (
+            float(self.get_parameter('steer_pid_kp').value),
+            float(self.get_parameter('steer_pid_ki').value),
+            float(self.get_parameter('steer_pid_kd').value),
         )
-        self.steer_pid_kd = max(
-            0.0, float(self.get_parameter('steer_pid_kd').value)
+        self.steer_pid_kp, self.steer_pid_ki, self.steer_pid_kd = (
+            override if override >= 0.0 else default
+            for override, default in zip(gain_parameters, profile_gains)
         )
         self.steer_pid_integral_limit_pwm = max(
             0.0,
@@ -153,13 +208,6 @@ class DriveControlNode(Node):
                 abs(int(self.get_parameter('steer_min_pwm').value)),
             ),
         )
-        if self.parking_mode:
-            # parking.launch.py gives this node the parking_drive_control
-            # name. Keep parking PID fixed here even if generic controller
-            # parameters are supplied by another launch/config file.
-            self.steer_pid_kp = PARKING_STEER_PID_KP
-            self.steer_pid_ki = PARKING_STEER_PID_KI
-            self.steer_pid_kd = PARKING_STEER_PID_KD
         if not (
             self.steer_raw_left
             > self.steer_raw_center
@@ -219,7 +267,8 @@ class DriveControlNode(Node):
             f'{self.steering_raw_topic} closed-loop feedback; '
             f'raw left/center/right='
             f'{self.steer_raw_left}/{self.steer_raw_center}/'
-            f'{self.steer_raw_right}; PID='
+            f'{self.steer_raw_right}; PID profile={self.steer_pid_profile} '
+            f'gains='
             f'{self.steer_pid_kp:.2f}/{self.steer_pid_ki:.2f}/'
             f'{self.steer_pid_kd:.2f}'
         )

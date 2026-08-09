@@ -27,7 +27,9 @@ STATE_RED_LIGHT = 0
 STATE_GREEN_LIGHT = 1
 STATE_NO_LIGHT = 2
 
-CONFIDENCE_THRESHOLD = 0.7
+CONFIDENCE_THRESHOLD = 0.9
+MIN_BBOX_WIDTH_PX = 100
+MIN_BBOX_HEIGHT_PX = 50
 FRAME_INTERVAL = 1
 INPUT_SIZE = 640
 RED_CLASS_ID = 2
@@ -48,6 +50,8 @@ class TrafficLightYoloNode(Node):
         self.declare_parameter('state_topic', TRAFFIC_LIGHT_STATE_TOPIC)
         self.declare_parameter('model_path', '')
         self.declare_parameter('confidence_threshold', CONFIDENCE_THRESHOLD)
+        self.declare_parameter('min_bbox_width_px', MIN_BBOX_WIDTH_PX)
+        self.declare_parameter('min_bbox_height_px', MIN_BBOX_HEIGHT_PX)
         self.declare_parameter('frame_interval', FRAME_INTERVAL)
         self.declare_parameter('input_size', INPUT_SIZE)
         self.declare_parameter('cuda_device_id', CUDA_DEVICE_ID)
@@ -63,6 +67,12 @@ class TrafficLightYoloNode(Node):
         self.confidence_threshold = float(np.clip(
             self.get_parameter('confidence_threshold').value, 0.0, 1.0
         ))
+        self.min_bbox_width_px = max(
+            0, int(self.get_parameter('min_bbox_width_px').value)
+        )
+        self.min_bbox_height_px = max(
+            0, int(self.get_parameter('min_bbox_height_px').value)
+        )
         self.frame_interval = max(
             1, int(self.get_parameter('frame_interval').value)
         )
@@ -121,6 +131,7 @@ class TrafficLightYoloNode(Node):
             f'every={self.frame_interval} frames, input={self.input_size}x'
             f'{self.input_size}, provider=CUDAExecutionProvider:'
             f'{self.cuda_device_id}, confidence>={self.confidence_threshold:.2f}'
+            f', bbox>{self.min_bbox_width_px}x{self.min_bbox_height_px}px'
         )
 
     def _setup_cuda_session(self):
@@ -235,6 +246,16 @@ class TrafficLightYoloNode(Node):
             )
             state, confidence, bbox = STATE_NO_LIGHT, 0.0, (0, 0, 0, 0)
         bbox_size = self.bbox_size(bbox)
+        if (
+            bbox_size[0] <= self.min_bbox_width_px
+            or bbox_size[1] <= self.min_bbox_height_px
+        ):
+            state, confidence, bbox = (
+                STATE_NO_LIGHT,
+                0.0,
+                (0, 0, 0, 0),
+            )
+            bbox_size = (0, 0)
         self.publish_state(state, confidence, bbox_size)
         if self.debug_view:
             self.show_debug(frame, state, confidence, bbox)
@@ -379,7 +400,8 @@ class TrafficLightYoloNode(Node):
         if confidence < self.confidence_threshold:
             cv2.putText(
                 debug,
-                f'no detection >= {self.confidence_threshold:.2f}',
+                f'no detection: conf>={self.confidence_threshold:.2f}, '
+                f'bbox>{self.min_bbox_width_px}x{self.min_bbox_height_px}px',
                 (10, 28),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.7,

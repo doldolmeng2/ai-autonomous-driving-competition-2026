@@ -118,7 +118,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'traffic_light_confidence',
-            default_value='0.7',
+            default_value='0.9',
             description='신호등 클래스 최소 신뢰도',
         ),
         DeclareLaunchArgument(
