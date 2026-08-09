@@ -115,7 +115,7 @@ def generate_launch_description():
             description='LiDAR scan rate; fixed default is 10 Hz',
         ),
         DeclareLaunchArgument(
-            'debug_view', default_value='true',
+            'debug_view', default_value='false',
             description='OpenCV 디버그 창. 주행 중에는 끄는 게 좋다',
         ),
     ]

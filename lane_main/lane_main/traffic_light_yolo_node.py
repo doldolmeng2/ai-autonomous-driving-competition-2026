@@ -34,7 +34,7 @@ RED_CLASS_ID = 2
 GREEN_CLASS_ID = 0
 NO_LIGHT_CLASS_ID = 1
 CUDA_DEVICE_ID = 0
-DEBUG_VIEW = True
+DEBUG_VIEW = False
 DEBUG_WINDOW_NAME = 'traffic_light_yolo_bbox'
 
 

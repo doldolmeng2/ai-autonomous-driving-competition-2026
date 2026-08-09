@@ -47,7 +47,7 @@ LANE_CHANGE_MAX_PER_DIRECTION = 1
 
 
 ##################### 신호등 관련 파라미터 ######################
-DEBUG_VIEW = True
+DEBUG_VIEW = False
 TRAFFIC_DEBUG_WINDOW_NAME = 'mission_lane_traffic_light'
 LIDAR_DEBUG_WINDOW_NAME = 'mission_lane_lidar_debug'
 LIDAR_DEBUG_IMAGE_SIZE = 640
