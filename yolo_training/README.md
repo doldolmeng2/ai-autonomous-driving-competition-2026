@@ -1,6 +1,7 @@
 # Traffic-light YOLOv8 training
 
-Roboflow에서 라벨링한 신호등 데이터를 내려받아 `YOLOv8n`을 학습하고 결과를 시험하는 코드입니다.
+Roboflow에서 라벨링한 신호등 데이터를 내려받아 `YOLOv8n`을 학습하고 ONNX 모델로
+자동 변환한 뒤 결과를 시험하는 코드입니다.
 
 ## 1. Roboflow 내보내기
 
@@ -62,11 +63,21 @@ python train.py ~/Downloads/traffic-light.zip \
   --model yolov8s.pt --name traffic_light_yolov8s
 ```
 
-최종 가중치는 다음 위치에 생성됩니다.
+학습이 끝나면 가장 성능이 좋은 체크포인트를 자동으로 ONNX로 변환합니다. 배포에 사용할
+최종 모델은 다음 위치에 생성됩니다.
 
 ```text
-yolo_training/runs/traffic_light_yolov8n/weights/best.pt
+yolo_training/runs/traffic_light_yolov8n/weights/best.onnx
 ```
+
+기본 ONNX opset은 17입니다. 입력 크기를 런타임에서 바꿔야 할 때만 `--dynamic`을 사용합니다.
+
+```bash
+python train.py ~/Downloads/traffic-light.zip --opset 17 --dynamic
+```
+
+학습 과정상 `best.pt`도 중간 산출물로 남지만, 실제 배포와 아래 추론에는 `best.onnx`를
+사용합니다.
 
 ## 4. 추론하기
 
@@ -74,7 +85,7 @@ yolo_training/runs/traffic_light_yolov8n/weights/best.pt
 
 ```bash
 python predict.py \
-  --weights runs/traffic_light_yolov8n/weights/best.pt \
+  --model runs/traffic_light_yolov8n/weights/best.onnx \
   --source test.jpg --save
 ```
 
@@ -82,7 +93,7 @@ python predict.py \
 
 ```bash
 python predict.py \
-  --weights runs/traffic_light_yolov8n/weights/best.pt \
+  --model runs/traffic_light_yolov8n/weights/best.onnx \
   --source test.mp4 --show
 ```
 

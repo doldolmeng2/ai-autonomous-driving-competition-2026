@@ -13,7 +13,14 @@ def source_value(value: str) -> str | int:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--weights", type=Path, required=True, help="Path to best.pt")
+    parser.add_argument(
+        "--model",
+        "--weights",
+        dest="model",
+        type=Path,
+        required=True,
+        help="Path to exported best.onnx (--weights is kept as an alias)",
+    )
     parser.add_argument("--source", required=True, help="Image/video path or webcam number such as 0")
     parser.add_argument("--conf", type=float, default=0.40)
     parser.add_argument("--imgsz", type=int, default=640)
@@ -24,7 +31,7 @@ def main() -> None:
 
     from ultralytics import YOLO
 
-    model = YOLO(str(args.weights.expanduser().resolve()))
+    model = YOLO(str(args.model.expanduser().resolve()), task="detect")
     for results in model.predict(
         source=source_value(args.source),
         conf=args.conf,

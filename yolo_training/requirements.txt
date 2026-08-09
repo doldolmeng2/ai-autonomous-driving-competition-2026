@@ -1,2 +1,5 @@
 ultralytics>=8.3,<9
 PyYAML>=6.0,<7
+onnx>=1.14
+onnxruntime-gpu>=1.17
+onnxslim>=0.1

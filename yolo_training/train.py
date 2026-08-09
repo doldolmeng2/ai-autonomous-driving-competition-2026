@@ -86,6 +86,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--name", default="traffic_light_yolov8n")
     parser.add_argument("--project", type=Path, default=ROOT / "runs")
     parser.add_argument("--cache", action="store_true", help="Cache images in RAM for faster training")
+    parser.add_argument("--opset", type=int, default=17, help="ONNX opset version (default: 17)")
+    parser.add_argument(
+        "--dynamic",
+        action="store_true",
+        help="Export ONNX with dynamic input batch and image dimensions",
+    )
     return parser.parse_args()
 
 
@@ -116,8 +122,26 @@ def main() -> int:
             plots=True,
         )
         save_dir = Path(result.save_dir)
+        best_pt = save_dir / "weights" / "best.pt"
+        if not best_pt.is_file():
+            raise FileNotFoundError(f"Training finished but best checkpoint was not found: {best_pt}")
+
+        export_model = YOLO(str(best_pt))
+        onnx_path = Path(
+            export_model.export(
+                format="onnx",
+                imgsz=args.imgsz,
+                opset=args.opset,
+                dynamic=args.dynamic,
+                simplify=True,
+                device=args.device,
+            )
+        ).resolve()
+        if not onnx_path.is_file():
+            raise RuntimeError(f"ONNX export did not create the expected file: {onnx_path}")
+
         print(f"\nTraining complete: {save_dir}")
-        print(f"Best weights     : {save_dir / 'weights' / 'best.pt'}")
+        print(f"ONNX model       : {onnx_path}")
         return 0
     except Exception as error:
         print(f"ERROR: {error}", file=sys.stderr)
