@@ -4,21 +4,18 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image, LaserScan
-from std_msgs.msg import Float32MultiArray
 
 
 DEFAULT_REQUIRED_TOPICS = [
     '/camera/high/image_raw',
     '/camera/low/image_raw',
     '/scan',
-    '/ultrasonic/ranges',
 ]
 
 TOPIC_TYPES = {
     '/camera/high/image_raw': Image,
     '/camera/low/image_raw': Image,
     '/scan': LaserScan,
-    '/ultrasonic/ranges': Float32MultiArray,
 }
 
 

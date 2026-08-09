@@ -1,6 +1,6 @@
 # 세그멘테이션 차선 인식
 
-색상 임계값(`color_profiles.yaml`) 대신 딥러닝 세그멘테이션으로 차선을 찾는다.
+PIDNet 딥러닝 세그멘테이션으로 차선을 찾는다.
 장소마다 임계값을 다시 잡을 필요가 없다.
 
 **주행 로직은 하나도 바뀌지 않았다.** BEV 워프, 초록 매트 검증, 중앙선 폴백,
@@ -16,7 +16,7 @@ bash setup_pidnet.sh
 # 2) 빌드
 cd ~/ros2_ws && colcon build --symlink-install && source install/setup.bash
 
-# 3) 실행 (기존 timed_lane_main.launch.py 와 같은 구성)
+# 3) 실행
 ros2 launch lane_main seg_lane_main.launch.py
 ```
 
@@ -27,8 +27,7 @@ ros2 launch lane_main seg_lane_main.launch.py
                         클래스=['background','road','lane_solid','lane_dashed','green_mat','light_gray']
 ```
 
-대신 **`색 임계값 경로로 전환한다`** 가 뜨면 모델 로딩에 실패해서 기존 방식으로
-돌아간 상태다. 주행은 되지만 세그멘테이션은 안 쓰인다.
+모델 로딩이나 추론에 실패하면 노드는 오류를 내고 종료한다.
 
 ## 런치 인자
 
@@ -43,17 +42,14 @@ ros2 launch lane_main seg_lane_main.launch.py --show-args
 | `lane_seg_root` | 자동 | 저장소 안에서 찾는다 |
 | `device` | `cuda` | |
 | `debug_view` | `false` | OpenCV 디버그 창. 주행 중엔 끌 것 |
-| `fallback_to_color` | `true` | 추론 실패 시 색 임계값으로 자동 전환 |
 
 ## 어떻게 붙어 있나
 
 `seg_lane_offset_node` 는 `timed_lane_offset_node` 를 **상속**해서
 `segment_colors()` **한 메서드만** 오버라이드한다.
 
-원본의 `segment_colors()` 는 클래스마다 고정된 BGR 색을 칠한 이미지를
-돌려주고, 그 뒤 단계(BEV 워프, 흰색/초록 마스크 추출, 디버그 시각화)는
-전부 그 색을 기준으로 동작한다. 그래서 모델 출력을 **같은 색으로** 칠해
-돌려주면 나머지가 그대로 돈다.
+PIDNet 출력을 후처리용 고정 BGR 색으로 바꾼 뒤 BEV 워프, 흰색/초록 마스크
+추출, 디버그 시각화에 전달한다.
 
 ```
 모델 클래스        ->  원본이 쓰던 색
@@ -65,18 +61,14 @@ light_gray           ->  (211,211,211)  light_gray
 background           ->  (0,0,0)        미분류
 ```
 
-기존 노드 파일은 건드리지 않았고, 원본 로직이 나중에 고쳐지면 이 노드도
-자동으로 따라간다.
-
 ### 안전장치
 
 **워밍업** — 첫 추론은 cuDNN 벤치마크와 CUDA 컨텍스트 초기화 때문에 오래
 걸린다. 노드 시작 시 더미 프레임으로 미리 치른다. 이게 없으면 출발 직후
 수 초에서 십수 초간 조향이 멈춘다.
 
-**자동 폴백** — 모델 로딩이나 추론이 실패하면 기존 색 임계값 경로로 전환하고
-에러를 남긴다. 주행 중 GPU 문제로 노드가 죽지 않는다.
-`fallback_to_color:=false` 로 끄면 예외가 그대로 올라간다.
+**실패 감지** — 모델 로딩이나 추론이 실패하면 예외를 발생시켜 잘못된 인식
+결과로 주행하지 않는다.
 
 ## 클래스
 

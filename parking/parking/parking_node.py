@@ -9,20 +9,16 @@ from cv_bridge import CvBridge
 from geometry_msgs.msg import PoseStamped
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import Image, LaserScan, Range
-from std_msgs.msg import Bool, Float32MultiArray, Int16MultiArray, String
+from sensor_msgs.msg import Image, LaserScan
+from std_msgs.msg import Bool, Int16MultiArray, String
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from .camera_assist import CameraAssist, CameraAssistConfig
 from .geometry import transform_points_2d
 from .lidar_slot_detector import LidarDetectorConfig, LidarSlotDetector
-from .models import SlotEstimate, SlotSide
+from .models import SlotEstimate
 from .parking_fsm import ParkingFSM, ParkingFSMConfig
 from .slot_fusion import SlotFusion, SlotFusionConfig
-from .ultrasonic_safety import (
-    UltrasonicSafety,
-    UltrasonicSafetyConfig,
-)
 
 
 class ParkingNode(Node):
@@ -125,38 +121,6 @@ class ParkingNode(Node):
             )
         )
 
-        self.ultrasonic = UltrasonicSafety(
-            UltrasonicSafetyConfig(
-                median_window=int(
-                    self._p(
-                        "ultrasonic.median_window", 5
-                    )
-                ),
-                stale_timeout=float(
-                    self._p(
-                        "ultrasonic.stale_timeout", 0.6
-                    )
-                ),
-                slow_distance=float(
-                    self._p(
-                        "ultrasonic.slow_distance", 0.25
-                    )
-                ),
-                hard_stop_distance=float(
-                    self._p(
-                        "ultrasonic.hard_stop_distance",
-                        0.12,
-                    )
-                ),
-                enable_alignment_steering_bias=bool(
-                    self._p(
-                        "ultrasonic.enable_alignment_steering_bias",
-                        False,
-                    )
-                ),
-            )
-        )
-
         self.fsm = ParkingFSM(
             ParkingFSMConfig(
                 approach_speed=int(
@@ -199,12 +163,6 @@ class ParkingNode(Node):
                 target_depth=float(
                     self._p(
                         "control.target_depth", 0.90
-                    )
-                ),
-                target_rear_stop_distance=float(
-                    self._p(
-                        "control.target_rear_stop_distance",
-                        0.14,
                     )
                 ),
                 counter_trigger_deg=float(
@@ -262,7 +220,6 @@ class ParkingNode(Node):
             self._p("timeouts.camera", 0.8)
         )
         self.out_line_detected = False
-        self.last_command_speed = 0
         self.latest_slot: Optional[SlotEstimate] = None
 
         self.motor_pub = self.create_publisher(
@@ -273,11 +230,6 @@ class ParkingNode(Node):
         )
         self.reason_pub = self.create_publisher(
             String, "/parking/reason", 10
-        )
-        self.clearance_pub = self.create_publisher(
-            Float32MultiArray,
-            "/parking/clearances",
-            10,
         )
         self.target_pose_pub = self.create_publisher(
             PoseStamped,
@@ -303,16 +255,6 @@ class ParkingNode(Node):
             self._on_low_camera,
             qos_profile_sensor_data,
         )
-        for index in range(1, 7):
-            self.create_subscription(
-                Range,
-                f"/ultrasonic/range_{index}",
-                lambda msg, i=index: self._on_ultrasonic(
-                    i, msg
-                ),
-                qos_profile_sensor_data,
-            )
-
         self.create_subscription(
             Bool,
             "/parking/start",
@@ -338,8 +280,7 @@ class ParkingNode(Node):
             self.fsm.start(time.monotonic())
 
         self.get_logger().info(
-            "Parking node ready: LiDAR primary, camera assist, "
-            "ultrasonic safety."
+            "Parking node ready: LiDAR primary, camera assist."
         )
 
     def _on_scan(self, msg: LaserScan) -> None:
@@ -412,15 +353,6 @@ class ParkingNode(Node):
                 throttle_duration_sec=2.0,
             )
 
-    def _on_ultrasonic(
-        self,
-        index: int,
-        msg: Range,
-    ) -> None:
-        self.ultrasonic.update(
-            index, float(msg.range), time.monotonic()
-        )
-
     def _on_start(self, msg: Bool) -> None:
         if msg.data:
             self.fusion.reset()
@@ -440,21 +372,9 @@ class ParkingNode(Node):
             self.latest_slot = stable_slot
         slot = stable_slot or self.latest_slot
 
-        side = (
-            slot.side
-            if slot is not None
-            else SlotSide.UNKNOWN
-        )
-        safety = self.ultrasonic.assess(
-            self.last_command_speed,
-            self.fsm.state,
-            side,
-        )
-
         lidar_fresh = (
             now - self.last_lidar_at <= self.lidar_timeout
         )
-        ultrasonic_fresh = self.ultrasonic.all_fresh(now)
         camera_fresh = (
             now - max(
                 self.last_high_camera_at,
@@ -464,7 +384,6 @@ class ParkingNode(Node):
         )
         required_fresh = (
             lidar_fresh
-            and ultrasonic_fresh
             and (
                 camera_fresh
                 if self.require_camera_for_motion
@@ -475,12 +394,9 @@ class ParkingNode(Node):
         command = self.fsm.step(
             now,
             slot,
-            safety,
             self.out_line_detected,
             required_fresh,
-            self.ultrasonic.rear_minimum(),
         )
-        self.last_command_speed = command.speed
 
         motor = Int16MultiArray()
         motor.data = [command.steer, command.speed]
@@ -493,10 +409,6 @@ class ParkingNode(Node):
         reason = String()
         reason.data = command.reason
         self.reason_pub.publish(reason)
-
-        clearances = Float32MultiArray()
-        clearances.data = self.ultrasonic.all_filtered()
-        self.clearance_pub.publish(clearances)
 
         if slot is not None:
             self._publish_target_pose(slot)

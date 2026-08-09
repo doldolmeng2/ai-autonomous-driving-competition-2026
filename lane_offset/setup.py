@@ -21,13 +21,9 @@ setup(
     license='TODO: License declaration',
     entry_points={
         'console_scripts': [
-            'timed_lane_offset_node = lane_offset.timed_lane_offset_node:main',
             'seg_lane_offset_node = lane_offset.seg_lane_offset_node:main',
-            'timed_lane_offset_node_osy = lane_offset.timed_lane_offset_node_osy:main',
             'mission_lane_offset_node = lane_offset.mission_lane_offset_node:main',
-            'mission_lane_offset_node_osy = lane_offset.mission_lane_offset_node_osy:main',
             'lane_offset_debug_viewer_node = lane_offset.lane_offset_debug_viewer_node:main',
-            'select_color_profile = lane_offset.select_color_profile:main',
         ],
     },
 )

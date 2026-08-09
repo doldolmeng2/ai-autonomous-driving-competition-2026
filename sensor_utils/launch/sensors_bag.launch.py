@@ -32,12 +32,6 @@ def generate_launch_description():
             output='screen',
             parameters=[{'port': 'auto'}],
         ),
-        Node(
-            package='sensor_topic',
-            executable='ultrasonic_node',
-            output='screen',
-            parameters=[str(share / 'config' / 'ultrasonic.yaml')],
-        ),
         ExecuteProcess(
             cmd=['ros2', 'bag', 'record', '-a'],
             output='screen',

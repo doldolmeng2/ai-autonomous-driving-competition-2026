@@ -14,7 +14,7 @@ def find_lidar_port():
     if by_id_dir.is_dir():
         for device in sorted(by_id_dir.iterdir()):
             name = device.name.lower()
-            # /dev/ttyACM0 is the ultrasonic Arduino in this vehicle.
+            # /dev/ttyACM0 is the motor-controller Arduino in this vehicle.
             if 'arduino' not in name:
                 return str(device)
 
@@ -88,12 +88,6 @@ def generate_launch_description():
                     value_type=float,
                 ),
             }],
-        ),
-        Node(
-            package='sensor_topic',
-            executable='ultrasonic_node',
-            output='screen',
-            parameters=[str(share / 'config' / 'ultrasonic.yaml')],
         ),
         Node(
             package='sensor_topic',

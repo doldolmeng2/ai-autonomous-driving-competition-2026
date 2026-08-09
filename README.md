@@ -21,8 +21,6 @@ colcon build --symlink-install --packages-select lane_offset lane_main parking
 ```text
 sensor_topic/camera_node -> /camera/high/image_raw
 sensor_topic/camera_node -> /camera/low/image_raw
-sensor_topic/arduino_communication_node -> /arduino/ultrasonic_raw
-sensor_topic/ultrasonic_node -> /ultrasonic/range_1 ... /ultrasonic/range_6
 sllidar_ros2 -> /scan
 sensor_topic/controller_node -> /manual_controller/joy
 ```
@@ -31,7 +29,7 @@ Timed lane driving:
 
 ```text
 /camera/high/image_raw
--> lane_offset/timed_lane_offset_node
+-> lane_offset/seg_lane_offset_node (PIDNet)
 -> /lane_offset
 -> lane_main/timed_lane_main_node
 -> /motor_control
@@ -43,7 +41,7 @@ Timed lane driving:
 Mission lane driving:
 
 ```text
-/camera/low/image_raw + /ultrasonic/range_1 ... /range_6 + /lane_offset
+/camera/low/image_raw + /lane_offset
 -> lane_main/mission_lane_main_node
 -> /lane_info + /motor_control
 
@@ -55,7 +53,7 @@ Mission lane driving:
 Parking:
 
 ```text
-/camera/high/image_raw + /ultrasonic/range_1 ... /range_6 + /scan
+/camera/high/image_raw + /camera/low/image_raw + /scan
 -> parking/parking_node
 -> /motor_control
 -> drive_control/drive_control_node
@@ -91,7 +89,7 @@ ros2 launch drive_control controller_drive.launch.py
 시간주행:
 
 ```bash
-ros2 launch lane_main timed_lane_main.launch.py
+ros2 launch lane_main seg_lane_main.launch.py
 ```
 
 차선 미션:
@@ -131,8 +129,6 @@ ros2 launch sensor_utils bag_visualization.launch.py
 | `/camera/low/image_raw` | `sensor_msgs/Image` |
 | `/camera/low/camera_info` | `sensor_msgs/CameraInfo` |
 | `/scan` | `sensor_msgs/LaserScan` |
-| `/ultrasonic/range_1` ... `/ultrasonic/range_6` | `sensor_msgs/Range` |
-| `/arduino/ultrasonic_raw` | `std_msgs/Float32MultiArray` |
 | `/manual_controller/joy` | `sensor_msgs/Joy` |
 | `/lane_info` | `std_msgs/Int16` |
 | `/lane_offset` | `std_msgs/Int16` |

@@ -8,7 +8,6 @@ from typing import Dict, Optional
 from .models import (
     ControlCommand,
     ParkingState,
-    SafetyDecision,
     SlotEstimate,
     SlotSide,
 )
@@ -30,7 +29,6 @@ class ParkingFSMConfig:
 
     staging_pass_distance: float = 0.20
     target_depth: float = 0.90
-    target_rear_stop_distance: float = 0.14
 
     stop_settle_time: float = 0.30
     steer_settle_time: float = 0.60
@@ -112,10 +110,8 @@ class ParkingFSM:
         self,
         now: float,
         slot: Optional[SlotEstimate],
-        safety: SafetyDecision,
         out_line_detected: bool,
         required_sensors_fresh: bool,
-        rear_minimum: float,
     ) -> ControlCommand:
         if self.state == ParkingState.IDLE:
             return ControlCommand(0, 0, "idle")
@@ -129,10 +125,6 @@ class ParkingFSM:
         if not required_sensors_fresh:
             self.emergency_stop("required_sensor_timeout", now)
             return ControlCommand(0, 0, "sensor_timeout")
-        if safety.hard_stop:
-            self.emergency_stop(safety.reason, now)
-            return ControlCommand(0, 0, safety.reason)
-
         timeout = self.config.state_timeouts.get(self.state)
         if timeout is not None and now - self.state_started_at > timeout:
             self.emergency_stop(
@@ -144,11 +136,8 @@ class ParkingFSM:
             if slot is not None:
                 self.locked_side = slot.side
                 self._transition(ParkingState.APPROACH, now)
-            return self._scaled(
-                0,
-                self.config.approach_speed,
-                safety,
-                "search_slot",
+            return ControlCommand(
+                0, self.config.approach_speed, "search_slot"
             )
 
         if self.state == ParkingState.APPROACH:
@@ -160,10 +149,9 @@ class ParkingFSM:
                 self._transition(ParkingState.STAGING, now)
                 return ControlCommand(0, 0, "staging_reached")
 
-            return self._scaled(
+            return ControlCommand(
                 0,
                 self.config.approach_speed,
-                safety,
                 "approach_and_pass_slot",
             )
 
@@ -196,10 +184,9 @@ class ParkingFSM:
                 self._transition(ParkingState.COUNTER_STEER, now)
                 return ControlCommand(0, 0, "counter_steer_trigger")
 
-            return self._scaled(
+            return ControlCommand(
                 self._steer_into_slot(),
                 self.config.reverse_arc_speed,
-                safety,
                 "reverse_arc",
             )
 
@@ -220,7 +207,6 @@ class ParkingFSM:
             steer = self._alignment_steer(
                 yaw_error,
                 lateral_error,
-                safety.steering_bias,
             )
 
             if (
@@ -234,27 +220,13 @@ class ParkingFSM:
                 self._transition(ParkingState.FINAL_REVERSE, now)
                 return ControlCommand(0, 0, "alignment_reached")
 
-            return self._scaled(
-                steer,
-                self.config.align_speed,
-                safety,
-                "align_in_slot",
+            return ControlCommand(
+                steer, self.config.align_speed, "align_in_slot"
             )
 
         if self.state == ParkingState.FINAL_REVERSE:
             if slot is None:
-                if (
-                    math.isfinite(rear_minimum)
-                    and rear_minimum
-                    <= self.config.target_rear_stop_distance
-                ):
-                    self._transition(ParkingState.VERIFY, now)
-                    return ControlCommand(
-                        0, 0, "rear_target_reached"
-                    )
-                return ControlCommand(
-                    0, 0, "slot_lost_final_reverse"
-                )
+                return ControlCommand(0, 0, "slot_lost_final_reverse")
 
             yaw_error = slot.axis_error()
             lateral_error = slot.lateral_error(
@@ -264,14 +236,7 @@ class ParkingFSM:
                 self.config.target_depth
             )
 
-            if (
-                depth_error <= self.config.final_depth_tolerance
-                or (
-                    math.isfinite(rear_minimum)
-                    and rear_minimum
-                    <= self.config.target_rear_stop_distance
-                )
-            ):
+            if depth_error <= self.config.final_depth_tolerance:
                 self._transition(ParkingState.VERIFY, now)
                 return ControlCommand(
                     0, 0, "target_depth_reached"
@@ -280,12 +245,10 @@ class ParkingFSM:
             steer = self._alignment_steer(
                 yaw_error,
                 lateral_error,
-                safety.steering_bias,
             )
-            return self._scaled(
+            return ControlCommand(
                 steer,
                 self.config.final_reverse_speed,
-                safety,
                 "final_reverse",
             )
 
@@ -296,15 +259,6 @@ class ParkingFSM:
                 )
 
             if slot is None:
-                if (
-                    math.isfinite(rear_minimum)
-                    and rear_minimum
-                    <= self.config.target_rear_stop_distance
-                ):
-                    self._transition(ParkingState.HOLD, now)
-                    return ControlCommand(
-                        0, 0, "verify_by_rear_ultrasonic"
-                    )
                 self.emergency_stop(
                     "cannot_verify_parked_pose", now
                 )
@@ -347,12 +301,7 @@ class ParkingFSM:
                 >= self.config.exit_straight_time
             ):
                 self._transition(ParkingState.OUT_CONFIRM, now)
-            return self._scaled(
-                0,
-                self.config.exit_speed,
-                safety,
-                "exit_straight",
-            )
+            return ControlCommand(0, self.config.exit_speed, "exit_straight")
 
         if self.state == ParkingState.OUT_CONFIRM:
             if out_line_detected and self.out_line_seen_at is None:
@@ -366,10 +315,9 @@ class ParkingFSM:
                 self._transition(ParkingState.DONE, now)
                 return ControlCommand(0, 0, "out_line_cleared")
 
-            return self._scaled(
+            return ControlCommand(
                 self.config.exit_turn_steer,
                 self.config.exit_speed,
-                safety,
                 "search_out_line",
             )
 
@@ -387,31 +335,16 @@ class ParkingFSM:
         self,
         yaw_error: float,
         lateral_error: float,
-        safety_bias: float,
     ) -> int:
         raw = self.config.reverse_steer_sign * (
             self.config.yaw_gain_deg_per_rad * yaw_error
             + self.config.lateral_gain_deg_per_m * lateral_error
         )
-        raw += safety_bias
         raw = max(
             -self.config.align_max_steer,
             min(self.config.align_max_steer, raw),
         )
         return int(round(raw))
-
-    @staticmethod
-    def _scaled(
-        steer: int,
-        speed: int,
-        safety: SafetyDecision,
-        reason: str,
-    ) -> ControlCommand:
-        return ControlCommand(
-            int(steer),
-            int(round(speed * safety.speed_scale)),
-            reason,
-        )
 
     def _transition(
         self,

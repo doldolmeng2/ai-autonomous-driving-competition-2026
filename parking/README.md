@@ -6,8 +6,6 @@
 
 - 전방 카메라 화각이 좁을 수 있으므로 **LiDAR가 주차 공간 검출의 주 센서**
 - 카메라는 화각 검증 전까지 **보조 힌트와 OUT 라인 확인**
-- 초음파는 기본적으로 **감속·비상 정지**
-- 정렬 단계의 초음파 조향 bias는 실차 검증 전까지 비활성화
 - 제어는 **정지 → 조향 → 주행** FSM
 
 ## LiDAR 주차공간 검출
@@ -53,28 +51,7 @@ LiDAR에서 계산하는 값:
 정렬 단계에서 제한적으로:
 
 ```text
-steer =
-  reverse_steer_sign
-  × (K_yaw × axis_error + K_lat × lateral_error)
-  + optional_ultrasonic_bias
-```
-
-## 초음파 피드백
-
-- `distance < hard_stop_distance` → 즉시 `[0, 0]`
-- `hard_stop_distance ≤ distance < slow_distance` → 속도 감소
-- 후진 원호 시 전면 바깥쪽 센서도 감시
-- 측면 거리 기반 steering bias는 기본 OFF
-
-센서 번호:
-
-```text
-1 front-left
-2 front-right
-3 side-left
-4 side-right
-5 rear-left
-6 rear-right
+steer = reverse_steer_sign × (K_yaw × axis_error + K_lat × lateral_error)
 ```
 
 ## 입력/출력
@@ -85,7 +62,6 @@ steer =
 /scan
 /camera/high/image_raw
 /camera/low/image_raw
-/ultrasonic/range_1 ... /ultrasonic/range_6
 ```
 
 출력:
@@ -95,7 +71,6 @@ steer =
 /parking/state       String
 /parking/reason      String
 /parking/target_pose PoseStamped
-/parking/clearances  Float32MultiArray
 ```
 
 ## 빌드
@@ -129,7 +104,6 @@ ros2 topic pub --once /parking/reset std_msgs/msg/Bool "{data: true}"
 - staging_pass_distance
 - counter_trigger_deg
 - target_depth
-- 후면 초음파 정지 거리
 - LiDAR ROI와 차체 self-mask
 - 두 카메라 화각과 OUT 라인 ROI
 - 모든 센서 TF
@@ -140,5 +114,5 @@ ros2 topic pub --once /parking/reset std_msgs/msg/Bool "{data: true}"
 
 - `/motor_control` Publisher는 주차 중 하나만 유지
 - drive_control 또는 Arduino에 300~500 ms watchdog 추가
-- 초음파 hard-stop 검증 전 자동 후진 금지
+- LiDAR 기반 정지·검증 로직을 실차에서 확인하기 전 자동 후진 금지
 - Arduino 코드는 기존 motor firmware 대체본이 아니라 참고용

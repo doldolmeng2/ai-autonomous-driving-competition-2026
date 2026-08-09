@@ -25,12 +25,8 @@ setup(
             'controller_viewer_node = sensor_utils.controller_viewer_node:main',
             'camera_viewer_node = sensor_utils.camera_viewer_node:main',
             'lidar_viewer_node = sensor_utils.lidar_viewer_node:main',
-            'ultrasonic_viewer_node = sensor_utils.ultrasonic_viewer_node:main',
             'camera_calibration_node = sensor_utils.camera_calibration_node:main',
             'camera_pose_check_node = sensor_utils.camera_pose_check_node:main',
-            'hsv_tuner_node = sensor_utils.hsv_tuner_node:main',
-            'ycrcb_tuner_node = sensor_utils.ycrcb_tuner_node:main',
-            'hsv_ycrcb_tuner_node = sensor_utils.hsv_ycrcb_tuner_node:main',
         ],
     },
 )

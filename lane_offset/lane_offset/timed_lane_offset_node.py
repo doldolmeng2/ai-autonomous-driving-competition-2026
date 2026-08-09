@@ -42,8 +42,6 @@ from std_msgs.msg import Int16
 
 import cv2
 
-from .color_profiles import load_color_classes
-
 ######################## 구독/발행 토픽 ########################
 IMAGE_TOPIC = '/camera/high/image_raw'
 LANE_OFFSET_TOPIC = '/lane_offset'
@@ -149,45 +147,11 @@ GREEN_MASK_WINDOW_NAME = 'ngg_green_mask'
 ################################################################
 
 
-def class_mask(hsv, ycrcb, color_class):
-    """흰색은 HSV만, 나머지 색은 설정된 HSV/YCrCb 교집합을 사용한다."""
-    h_lo, h_hi = color_class['hsv']['h']
-    s_lo, s_hi = color_class['hsv']['s']
-    v_lo, v_hi = color_class['hsv']['v']
-    mask = cv2.inRange(hsv, (h_lo, s_lo, v_lo), (h_hi, s_hi, v_hi))
-
-    if color_class['name'] == 'white':
-        return mask
-
-    ycrcb_range = color_class['ycrcb']
-    if ycrcb_range is not None:
-        y_lo, y_hi = ycrcb_range['y']
-        cr_lo, cr_hi = ycrcb_range['cr']
-        cb_lo, cb_hi = ycrcb_range['cb']
-        ycrcb_mask = cv2.inRange(
-            ycrcb, (y_lo, cr_lo, cb_lo), (y_hi, cr_hi, cb_hi)
-        )
-        mask = cv2.bitwise_and(mask, ycrcb_mask)
-    return mask
-
-
 class TimedLaneOffsetNggNode(Node):
     """오른쪽 실선을 기준 x에 맞추는 조향 offset 발행 노드."""
 
     def __init__(self):
         super().__init__('timed_lane_offset_node_ngg')
-
-        self.color_classes, self.color_profile_name, profile_path = (
-            load_color_classes([
-                {'name': 'white', 'color_bgr': (255, 255, 255)},
-                {'name': 'light_gray', 'color_bgr': (211, 211, 211)},
-                {'name': 'dark_gray', 'color_bgr': (105, 105, 105)},
-                {'name': 'green', 'color_bgr': (0, 255, 0)},
-            ])
-        )
-        self.get_logger().info(
-            f'Color profile={self.color_profile_name} ({profile_path})'
-        )
 
         self.declare_parameter('bev_y_top_ratio', BEV_Y_TOP_RATIO)
         self.declare_parameter('bev_y_bottom_ratio', BEV_Y_BOTTOM_RATIO)
@@ -537,14 +501,8 @@ class TimedLaneOffsetNggNode(Node):
     # 마스크
     # ======================================================================
     def segment_colors(self, frame):
-        """입력을 5색 분류 이미지로 바꾼다. BEV는 이 결과에 적용한다."""
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        ycrcb = cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)
-        segmented = np.zeros_like(frame, dtype=np.uint8)
-        for color_class in self.color_classes:
-            mask = class_mask(hsv, ycrcb, color_class)
-            segmented[mask > 0] = color_class['color_bgr']
-        return segmented
+        """Implemented by the PIDNet lane node."""
+        raise NotImplementedError('PIDNet segmentation is required')
 
     def make_white_mask(self, segmented_bev):
         white_mask = (

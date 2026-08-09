@@ -24,6 +24,12 @@ def application_actions(use_hardware):
             package='lane_offset',
             executable='mission_lane_offset_node',
             output='screen',
+            parameters=[{
+                'model_path': LaunchConfiguration('model_path'),
+                'dataset_info': LaunchConfiguration('dataset_info'),
+                'lane_seg_root': LaunchConfiguration('lane_seg_root'),
+                'device': LaunchConfiguration('device'),
+            }],
         ),
         Node(
             package='lane_main',
@@ -84,5 +90,9 @@ def launch_setup(context):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('use_hardware', default_value='true'),
+        DeclareLaunchArgument('model_path', default_value=''),
+        DeclareLaunchArgument('dataset_info', default_value=''),
+        DeclareLaunchArgument('lane_seg_root', default_value=''),
+        DeclareLaunchArgument('device', default_value='cuda'),
         OpaqueFunction(function=launch_setup),
     ])

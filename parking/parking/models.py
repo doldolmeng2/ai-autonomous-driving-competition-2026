@@ -79,15 +79,6 @@ class CameraHint:
 
 
 @dataclass(frozen=True)
-class SafetyDecision:
-    hard_stop: bool
-    speed_scale: float
-    steering_bias: float
-    reason: str
-    minimum_active_distance: float
-
-
-@dataclass(frozen=True)
 class ControlCommand:
     steer: int
     speed: int

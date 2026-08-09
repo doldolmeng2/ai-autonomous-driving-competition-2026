@@ -1,7 +1,6 @@
 """seg_lane_main.launch.py
 
-timed_lane_main.launch.py 와 완전히 같은 구성인데, 차선 인식만 색 임계값
-대신 세그멘테이션 모델을 쓴다(lane_offset/seg_lane_offset_node).
+PIDNet 세그멘테이션 모델로 차선을 인식한다(lane_offset/seg_lane_offset_node).
 
 lane_main / drive_control 은 그대로다. 인식 방식만 바뀐다.
 
@@ -15,8 +14,6 @@ lane_main / drive_control 은 그대로다. 인식 방식만 바뀐다.
     # 디버그 화면 켜기
     ros2 launch lane_main seg_lane_main.launch.py debug_view:=true
 
-    # 모델을 안 쓰고 색 임계값으로 (기존 노드와 같은 동작이 되는지 확인용)
-    ros2 launch lane_main seg_lane_main.launch.py model_path:=none
 """
 
 from pathlib import Path
@@ -80,10 +77,6 @@ def generate_launch_description():
             'debug_view', default_value='false',
             description='OpenCV 디버그 창. 주행 중에는 끄는 게 좋다',
         ),
-        DeclareLaunchArgument(
-            'fallback_to_color', default_value='true',
-            description='추론 실패 시 기존 색 임계값으로 자동 전환',
-        ),
     ]
 
     readiness = Node(
@@ -115,7 +108,6 @@ def generate_launch_description():
                     LaunchConfiguration('pipeline_rate_hz'), value_type=float
                 ),
                 'debug_view': LaunchConfiguration('debug_view'),
-                'fallback_to_color': LaunchConfiguration('fallback_to_color'),
             }],
         ),
         Node(

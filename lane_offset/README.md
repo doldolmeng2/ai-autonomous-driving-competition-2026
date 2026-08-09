@@ -4,11 +4,11 @@
 
 | Node | Subscribe | Publish |
 | --- | --- | --- |
-| `timed_lane_offset_node` | `/camera/high/image_raw` | `/lane_offset` |
+| `seg_lane_offset_node` | `/camera/high/image_raw` | `/lane_offset` |
 | `mission_lane_offset_node` | `/lane_info`, `/camera/high/image_raw` | `/lane_offset` |
 | `lane_offset_debug_viewer_node` | `/lane_offset/debug_image` | OpenCV window |
 
-`mission_lane_offset_node`에는 현재 `timed_lane_offset_node`의 BEV, 색상 경계
+`mission_lane_offset_node`에는 일반 주행 노드의 BEV, PIDNet 클래스 경계
 실선 검출, 중앙 점선 fallback, 근접 x 측정, offset 매핑 파라미터와 구현을
 독립적인 복사본으로 넣었다. 이후 한쪽 파일을 변경해도 다른 노드에는 자동으로
 반영되지 않는다. 미션 복사본에는 `/lane_info`에 따른 1/2차로 선택과 목적 차로
@@ -51,27 +51,4 @@ mission: /lane_info + /camera/high/image_raw -> lane_offset -> /lane_offset
 
 디버그 화면에서 하늘색 박스가 배제된 바깥 실선(`color`=색으로 확인,
 `memory`=기억으로 유지), 자홍 박스가 중앙 점선으로 선택된 덩어리다.
-초록/회색 임계값은 `sensor_utils`의 `hsv_tuner_node`로 맞춘다.
-
-## 장소별 색상 프로필
-
-색상 임계값은 `config/color_profiles.yaml`에 장소별로 저장한다.
-프로필은 노드 종류와 무관하게 `장소 -> colors -> 색상`으로 구성되며,
-모든 차선 노드가 활성 장소의 같은 팔레트를 사용한다. 새 장소는 가장 비슷한
-기존 프로필 전체를 복사하고 장소 이름과 HSV/YCrCb 값을 수정한다.
-범위는 항상 `[최솟값, 최댓값]` 순서로 적는다.
-
-빌드한 뒤 아래 명령으로 사용할 장소를 선택한다.
-
-```bash
-ros2 run lane_offset select_color_profile
-```
-
-장소 이름이나 화면에 표시된 번호를 입력하면 선택값이
-`~/.config/lane_offset/active_color_profile`에 저장된다. 실행 중인 차선 노드에는
-즉시 반영되지 않으며, `timed_lane_offset_node` 또는
-`mission_lane_offset_node`를 재시작할 때 적용된다. 시작 로그의
-`Color profile=...` 메시지로 실제 적용된 프로필을 확인할 수 있다.
-
-YAML 형식이나 색상 범위가 잘못되면 선택 명령은 그 프로필을 저장하지 않고,
-차선 노드도 임계값 없이 실행되지 않도록 시작 단계에서 오류를 발생시킨다.
+초록/회색 경계는 PIDNet의 `green_mat`, `light_gray` 클래스 예측을 사용한다.

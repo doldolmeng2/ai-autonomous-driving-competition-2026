@@ -6,7 +6,7 @@ from glob import glob
 
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import Float32MultiArray, Int16, Int16MultiArray
+from std_msgs.msg import Int16, Int16MultiArray
 
 from .serial_port import open_serial
 
@@ -14,24 +14,6 @@ LATENCY_LOG_PERIOD_SEC = 1.0
 
 
 MAX_RX_BUFFER_BYTES = 4096
-
-
-def parse_ultrasonic_line(line, sensor_count=6):
-    """Return a complete U frame in metres, or None for a damaged frame."""
-    parts = [part.strip() for part in line.split(',')]
-    if len(parts) != sensor_count + 1 or parts[0] != 'U':
-        return None
-
-    values = []
-    try:
-        for raw_value in parts[1:]:
-            value = float(raw_value)
-            if not math.isfinite(value) or value < 0.0:
-                value = math.inf
-            values.append(value)
-    except ValueError:
-        return None
-    return values
 
 
 def parse_rotation_line(line):
@@ -63,11 +45,9 @@ class ArduinoCommunicationNode(Node):
         self.declare_parameter('baudrate', 115200)
         self.declare_parameter('arduino_boot_delay', 2.0)
         self.declare_parameter('command_topic', '/arduino/motor_command')
-        self.declare_parameter('ultrasonic_raw_topic', '/arduino/ultrasonic_raw')
         self.declare_parameter(
             'steering_raw_topic', '/arduino/steering_raw'
         )
-        self.declare_parameter('sensor_count', 6)
         self.declare_parameter('command_rate_hz', 30.0)
         self.declare_parameter('command_timeout_sec', 0.5)
         self.declare_parameter('max_steer_pwm', 150)
@@ -78,9 +58,6 @@ class ArduinoCommunicationNode(Node):
         self.baudrate = int(self.get_parameter('baudrate').value)
         self.arduino_boot_delay = max(
             0.0, float(self.get_parameter('arduino_boot_delay').value)
-        )
-        self.sensor_count = max(
-            1, int(self.get_parameter('sensor_count').value)
         )
         self.command_rate_hz = max(
             1.0, float(self.get_parameter('command_rate_hz').value)
@@ -111,11 +88,6 @@ class ArduinoCommunicationNode(Node):
         self.command_to_serial_times = []
         self.last_latency_log_time = time.monotonic()
 
-        self.ultrasonic_publisher = self.create_publisher(
-            Float32MultiArray,
-            str(self.get_parameter('ultrasonic_raw_topic').value),
-            10,
-        )
         self.steering_raw_publisher = self.create_publisher(
             Int16,
             str(self.get_parameter('steering_raw_topic').value),
@@ -130,7 +102,7 @@ class ArduinoCommunicationNode(Node):
         self.create_timer(1.0 / self.command_rate_hz, self.poll)
         self.get_logger().info(
             'Arduino communication node owns ttyACM serial: motor TX first, '
-            'ultrasonic RX second, bridge watchdog enabled'
+            'steering feedback RX second, bridge watchdog enabled'
         )
 
     def command_callback(self, msg):
@@ -264,13 +236,6 @@ class ArduinoCommunicationNode(Node):
             line = raw_line.decode(errors='ignore').strip()
             if not line:
                 continue
-            values = parse_ultrasonic_line(line, self.sensor_count)
-            if values is not None:
-                message = Float32MultiArray()
-                message.data = values
-                self.ultrasonic_publisher.publish(message)
-                continue
-
             steering_raw = parse_rotation_line(line)
             if steering_raw is not None:
                 message = Int16()

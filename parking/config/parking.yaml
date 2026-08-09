@@ -30,11 +30,6 @@ parking_node:
     fusion.required_count: 5
     fusion.minimum_confidence: 0.45
 
-    ultrasonic.median_window: 5
-    ultrasonic.stale_timeout: 0.6
-    ultrasonic.slow_distance: 0.25
-    ultrasonic.hard_stop_distance: 0.12
-    ultrasonic.enable_alignment_steering_bias: false
 
     # 모두 실차 보정 전 임시값
     control.approach_speed: 22
@@ -49,7 +44,6 @@ parking_node:
 
     control.staging_pass_distance: 0.20
     control.target_depth: 0.90
-    control.target_rear_stop_distance: 0.14
     control.counter_trigger_deg: 35.0
     control.align_yaw_tolerance_deg: 8.0
     control.final_yaw_tolerance_deg: 5.0

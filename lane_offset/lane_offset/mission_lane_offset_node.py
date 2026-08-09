@@ -36,6 +36,10 @@
     - 초록 매트 근거 영역(파랑 점)과 측정 x(노란 원), 상태 텍스트
 """
 
+import sys
+import time
+from pathlib import Path
+
 import numpy as np
 import rclpy
 from rcl_interfaces.msg import SetParametersResult
@@ -46,14 +50,21 @@ from std_msgs.msg import Int16
 
 import cv2
 
-from .color_profiles import load_color_classes
-
 ######################## 구독/발행 토픽 ########################
 IMAGE_TOPIC = '/camera/high/image_raw'
 LANE_OFFSET_TOPIC = '/lane_offset'
 DEBUG_IMAGE_TOPIC = '/lane_offset/debug_image'
 LANE_INFO_TOPIC = '/lane_info'
 LANE_CHANGE_COMPLETE_TOPIC = '/lane_change_complete'
+
+DEFAULT_LANE_SEG = Path(__file__).resolve().parents[2] / 'lane_seg'
+CLASS_TO_COLOR = {
+    'lane_solid': (255, 255, 255),
+    'lane_dashed': (255, 255, 255),
+    'green_mat': (0, 255, 0),
+    'road': (105, 105, 105),
+    'light_gray': (211, 211, 211),
+}
 
 # 미션 전용: 1차선 기준과 차선 변경 고정 조향값.
 TARGET_LEFT_X = 100
@@ -166,45 +177,11 @@ GREEN_MASK_WINDOW_NAME = 'mission_lane_offset_boundary_mask'
 ################################################################
 
 
-def class_mask(hsv, ycrcb, color_class):
-    """흰색은 HSV만, 나머지 색은 설정된 HSV/YCrCb 교집합을 사용한다."""
-    h_lo, h_hi = color_class['hsv']['h']
-    s_lo, s_hi = color_class['hsv']['s']
-    v_lo, v_hi = color_class['hsv']['v']
-    mask = cv2.inRange(hsv, (h_lo, s_lo, v_lo), (h_hi, s_hi, v_hi))
-
-    if color_class['name'] == 'white':
-        return mask
-
-    ycrcb_range = color_class['ycrcb']
-    if ycrcb_range is not None:
-        y_lo, y_hi = ycrcb_range['y']
-        cr_lo, cr_hi = ycrcb_range['cr']
-        cb_lo, cb_hi = ycrcb_range['cb']
-        ycrcb_mask = cv2.inRange(
-            ycrcb, (y_lo, cr_lo, cb_lo), (y_hi, cr_hi, cb_hi)
-        )
-        mask = cv2.bitwise_and(mask, ycrcb_mask)
-    return mask
-
-
 class MissionLaneOffsetNode(Node):
     """오른쪽 실선을 기준 x에 맞추는 조향 offset 발행 노드."""
 
     def __init__(self):
         super().__init__('mission_lane_offset_node')
-
-        self.color_classes, self.color_profile_name, profile_path = (
-            load_color_classes([
-                {'name': 'white', 'color_bgr': (255, 255, 255)},
-                {'name': 'light_gray', 'color_bgr': (211, 211, 211)},
-                {'name': 'dark_gray', 'color_bgr': (105, 105, 105)},
-                {'name': 'green', 'color_bgr': (0, 255, 0)},
-            ])
-        )
-        self.get_logger().info(
-            f'Color profile={self.color_profile_name} ({profile_path})'
-        )
 
         self.declare_parameter('bev_y_top_ratio', BEV_Y_TOP_RATIO)
         self.declare_parameter('bev_y_bottom_ratio', BEV_Y_BOTTOM_RATIO)
@@ -271,6 +248,14 @@ class MissionLaneOffsetNode(Node):
         self.declare_parameter('max_offset_jump', MAX_OFFSET_JUMP)
         self.declare_parameter('offset_smoothing_alpha', OFFSET_SMOOTHING_ALPHA)
         self.declare_parameter('debug_view', DEBUG_VIEW)
+        self.declare_parameter(
+            'model_path', str(DEFAULT_LANE_SEG / 'models' / 'lane_pidnet_s.pt')
+        )
+        self.declare_parameter(
+            'dataset_info', str(DEFAULT_LANE_SEG / 'models' / 'dataset_info.json')
+        )
+        self.declare_parameter('lane_seg_root', str(DEFAULT_LANE_SEG))
+        self.declare_parameter('device', 'cuda')
 
         self.image_topic = IMAGE_TOPIC
         self.lane_offset_topic = LANE_OFFSET_TOPIC
@@ -326,6 +311,41 @@ class MissionLaneOffsetNode(Node):
         self.get_logger().info(
             f'Waiting for {LANE_INFO_TOPIC}; lane 2 targets right_x={self.target_right_x}, '
             f'lane 1 targets left_x={self.target_left_x}'
+        )
+        self._setup_segmenter()
+
+    def _setup_segmenter(self):
+        lane_seg_root = str(self.get_parameter('lane_seg_root').value) or str(
+            DEFAULT_LANE_SEG
+        )
+        model_path = str(self.get_parameter('model_path').value) or str(
+            DEFAULT_LANE_SEG / 'models' / 'lane_pidnet_s.pt'
+        )
+        dataset_info = str(self.get_parameter('dataset_info').value) or str(
+            DEFAULT_LANE_SEG / 'models' / 'dataset_info.json'
+        )
+        device = str(self.get_parameter('device').value)
+        if lane_seg_root not in sys.path:
+            sys.path.insert(0, lane_seg_root)
+        try:
+            from dsbuild.segmenter import LaneSegmenter
+            self.segmenter = LaneSegmenter(
+                model_path, dataset_info, device=device
+            )
+            self.segmentation_palette = np.zeros((256, 3), dtype=np.uint8)
+            for index, name in enumerate(self.segmenter.class_names):
+                color = CLASS_TO_COLOR.get(name)
+                if color is not None:
+                    self.segmentation_palette[index] = color
+            dummy = np.zeros((480, 640, 3), dtype=np.uint8)
+            started = time.monotonic()
+            for _ in range(3):
+                self.segmenter.predict(dummy)
+        except Exception as error:
+            raise RuntimeError('미션 PIDNet 초기화 실패') from error
+        self.get_logger().info(
+            f'PIDNet mission segmentation ready '
+            f'({time.monotonic() - started:.1f}s warm-up)'
         )
 
     # ======================================================================
@@ -691,14 +711,15 @@ class MissionLaneOffsetNode(Node):
     # 마스크
     # ======================================================================
     def segment_colors(self, frame):
-        """입력을 5색 분류 이미지로 바꾼다. BEV는 이 결과에 적용한다."""
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        ycrcb = cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)
-        segmented = np.zeros_like(frame, dtype=np.uint8)
-        for color_class in self.color_classes:
-            mask = class_mask(hsv, ycrcb, color_class)
-            segmented[mask > 0] = color_class['color_bgr']
-        return segmented
+        """PIDNet 클래스 예측을 차선 후처리용 고정 색 이미지로 바꾼다."""
+        pred = self.segmenter.predict(frame)
+        if pred.shape[:2] != frame.shape[:2]:
+            pred = cv2.resize(
+                pred,
+                (frame.shape[1], frame.shape[0]),
+                interpolation=cv2.INTER_NEAREST,
+            )
+        return self.segmentation_palette[pred]
 
     def make_white_mask(self, segmented_bev):
         white_mask = (
@@ -736,20 +757,15 @@ class MissionLaneOffsetNode(Node):
         return filtered
 
     def make_class_color_mask(self, segmented_bev, color_name):
-        color = next(
-            item['color_bgr'] for item in self.color_classes
-            if item['name'] == color_name
-        )
+        class_name = 'green_mat' if color_name == 'green' else color_name
+        color = CLASS_TO_COLOR[class_name]
         mask = (
             np.all(segmented_bev == color, axis=2).astype(np.uint8) * 255
         )
         if color_name == 'light_gray':
             cutoff_x = int(round(mask.shape[1] * LIGHT_GRAY_MASK_MAX_X_RATIO))
             mask[:, cutoff_x:] = 0
-            green_color = next(
-                item['color_bgr'] for item in self.color_classes
-                if item['name'] == 'green'
-            )
+            green_color = CLASS_TO_COLOR['green_mat']
             green_mask = (
                 np.all(segmented_bev == green_color, axis=2).astype(np.uint8) * 255
             )
