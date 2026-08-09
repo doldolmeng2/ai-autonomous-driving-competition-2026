@@ -91,7 +91,7 @@ LIGHT_GRAY_MIN_PIXELS = 10
 LIGHT_GRAY_MIN_RATIO = 0.08
 # 초록이 덩어리보다 오른쪽에 있어야 한다(중앙 점선/왼쪽 실선 배제).
 # 이웃 초록의 평균 x가 덩어리 평균 x보다 이 값 이상 커야 한다.
-GREEN_RIGHT_MARGIN_PX = -1000 # 이거 안 쓴다는 의미로 -1000을 넣는다.
+GREEN_RIGHT_MARGIN_PX = 10 # 이거 안 쓴다는 의미로 -1000을 넣는다.
 # 1차선 경계 근거인 밝은 회색은 BEV 왼쪽 절반에서만 사용한다.
 # 오른쪽 바닥/구조물이 밝은 회색으로 분류되어 차선 변경이 조기 완료되는 것을 막는다.
 LIGHT_GRAY_MASK_MAX_X_RATIO = 0.5
@@ -166,25 +166,24 @@ GREEN_MASK_WINDOW_NAME = 'mission_lane_offset_boundary_mask'
 ################################################################
 
 
-def class_mask(hsv, ycrcb, color_class):
-    """흰색은 HSV만, 나머지 색은 설정된 HSV/YCrCb 교집합을 사용한다."""
-    h_lo, h_hi = color_class['hsv']['h']
-    s_lo, s_hi = color_class['hsv']['s']
-    v_lo, v_hi = color_class['hsv']['v']
-    mask = cv2.inRange(hsv, (h_lo, s_lo, v_lo), (h_hi, s_hi, v_hi))
-
-    if color_class['name'] == 'white':
-        return mask
-
-    ycrcb_range = color_class['ycrcb']
-    if ycrcb_range is not None:
-        y_lo, y_hi = ycrcb_range['y']
-        cr_lo, cr_hi = ycrcb_range['cr']
-        cb_lo, cb_hi = ycrcb_range['cb']
-        ycrcb_mask = cv2.inRange(
-            ycrcb, (y_lo, cr_lo, cb_lo), (y_hi, cr_hi, cb_hi)
-        )
-        mask = cv2.bitwise_and(mask, ycrcb_mask)
+def class_mask(hsv, ycrcb, lab, color_class):
+    """해당 색에 정의된 색공간 마스크를 모두 AND한다."""
+    mask = None
+    color_spaces = (
+        ('hsv', hsv, ('h', 's', 'v')),
+        ('ycrcb', ycrcb, ('y', 'cr', 'cb')),
+        ('lab', lab, ('l', 'a', 'b')),
+    )
+    for space_name, image, channels in color_spaces:
+        ranges = color_class.get(space_name)
+        if ranges is None:
+            continue
+        lower = tuple(ranges[channel][0] for channel in channels)
+        upper = tuple(ranges[channel][1] for channel in channels)
+        space_mask = cv2.inRange(image, lower, upper)
+        mask = space_mask if mask is None else cv2.bitwise_and(mask, space_mask)
+    if mask is None:
+        raise ValueError(f"No color space configured for {color_class['name']}")
     return mask
 
 
@@ -692,11 +691,24 @@ class MissionLaneOffsetNode(Node):
     # ======================================================================
     def segment_colors(self, frame):
         """입력을 5색 분류 이미지로 바꾼다. BEV는 이 결과에 적용한다."""
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        ycrcb = cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)
+        hsv = (
+            cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+            if any(item['hsv'] is not None for item in self.color_classes)
+            else None
+        )
+        ycrcb = (
+            cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)
+            if any(item['ycrcb'] is not None for item in self.color_classes)
+            else None
+        )
+        lab = (
+            cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+            if any(item['lab'] is not None for item in self.color_classes)
+            else None
+        )
         segmented = np.zeros_like(frame, dtype=np.uint8)
         for color_class in self.color_classes:
-            mask = class_mask(hsv, ycrcb, color_class)
+            mask = class_mask(hsv, ycrcb, lab, color_class)
             segmented[mask > 0] = color_class['color_bgr']
         return segmented
 

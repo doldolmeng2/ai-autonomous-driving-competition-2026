@@ -77,7 +77,7 @@ GREEN_NEAR_DISTANCE_PX = 20
 GREEN_MIN_PIXELS = 10
 # 초록이 덩어리보다 오른쪽에 있어야 한다(중앙 점선/왼쪽 실선 배제).
 # 이웃 초록의 평균 x가 덩어리 평균 x보다 이 값 이상 커야 한다.
-GREEN_RIGHT_MARGIN_PX = -1000
+GREEN_RIGHT_MARGIN_PX = 10
 ################################################################
 
 
@@ -101,6 +101,11 @@ TARGET_RIGHT_X = 540
 # 초록 매트 검증을 통과한 오른쪽 실선이 이 프레임 수만큼 연속으로 보일 때만
 # 중앙선 fallback에서 오른쪽 실선 제어로 복귀한다.
 RIGHT_GREEN_STABLE_FRAMES = 10 
+# 오른쪽 실선이 끊겼을 때 BEV 전체에서 흰색 비율이 이 값 이상이면
+# 중앙선 탐색 대신 직전 오른쪽 실선 근처의 흰색 덩어리를 추적한다.
+WHITE_OVERLOAD_RATIO = 0.08
+# 과다 검출 폴백에서 직전 오른쪽 실선 x와 이 거리 이내인 덩어리만 허용한다.
+RIGHT_WHITE_FALLBACK_HALF_WIDTH_PX = 100
 # 오른쪽 실선이 안 보일 때 중앙 점선이 있어야 할 BEV 화면 x. 기본값은
 # TARGET_RIGHT_X - 차선 폭(약 190px)이며, 실제 BEV 디버그 화면에서 조정한다.
 TARGET_CENTER_X = 108
@@ -149,25 +154,24 @@ GREEN_MASK_WINDOW_NAME = 'ngg_green_mask'
 ################################################################
 
 
-def class_mask(hsv, ycrcb, color_class):
-    """흰색은 HSV만, 나머지 색은 설정된 HSV/YCrCb 교집합을 사용한다."""
-    h_lo, h_hi = color_class['hsv']['h']
-    s_lo, s_hi = color_class['hsv']['s']
-    v_lo, v_hi = color_class['hsv']['v']
-    mask = cv2.inRange(hsv, (h_lo, s_lo, v_lo), (h_hi, s_hi, v_hi))
-
-    if color_class['name'] == 'white':
-        return mask
-
-    ycrcb_range = color_class['ycrcb']
-    if ycrcb_range is not None:
-        y_lo, y_hi = ycrcb_range['y']
-        cr_lo, cr_hi = ycrcb_range['cr']
-        cb_lo, cb_hi = ycrcb_range['cb']
-        ycrcb_mask = cv2.inRange(
-            ycrcb, (y_lo, cr_lo, cb_lo), (y_hi, cr_hi, cb_hi)
-        )
-        mask = cv2.bitwise_and(mask, ycrcb_mask)
+def class_mask(hsv, ycrcb, lab, color_class):
+    """해당 색에 정의된 색공간 마스크를 모두 AND한다."""
+    mask = None
+    color_spaces = (
+        ('hsv', hsv, ('h', 's', 'v')),
+        ('ycrcb', ycrcb, ('y', 'cr', 'cb')),
+        ('lab', lab, ('l', 'a', 'b')),
+    )
+    for space_name, image, channels in color_spaces:
+        ranges = color_class.get(space_name)
+        if ranges is None:
+            continue
+        lower = tuple(ranges[channel][0] for channel in channels)
+        upper = tuple(ranges[channel][1] for channel in channels)
+        space_mask = cv2.inRange(image, lower, upper)
+        mask = space_mask if mask is None else cv2.bitwise_and(mask, space_mask)
+    if mask is None:
+        raise ValueError(f"No color space configured for {color_class['name']}")
     return mask
 
 
@@ -391,9 +395,12 @@ class TimedLaneOffsetNggNode(Node):
         white_mask = self.make_white_mask(bev)
         green_mask = self.make_green_mask(bev)
         self.show_mask_windows(white_mask, green_mask)
+        white_ratio = float(np.count_nonzero(white_mask)) / float(white_mask.size)
+        white_overloaded = white_ratio >= WHITE_OVERLOAD_RATIO
 
+        right_candidates = self.collect_right_white_candidates(white_mask)
         right_mask, right_x, right_mode, right_reason = self.find_right_solid_line(
-            white_mask, green_mask
+            white_mask, green_mask, right_candidates
         )
         if right_x is None:
             self.right_green_stable_count = 0
@@ -410,60 +417,90 @@ class TimedLaneOffsetNggNode(Node):
         measure_mode = right_mode
         reject_reason = right_reason
         center_jump_rejected = False
+        right_white_fallback_used = False
 
         if self.right_green_stable_count < self.right_green_stable_frames:
-            # 오른쪽 실선은 초록 매트가 연속 프레임에서 확인될 때만 제어권을
-            # 받는다. 그 전에는 중앙 점선을 계속 사용해 짧은 초록 오검출에
-            # 조향 기준이 바뀌지 않게 한다.
-            if self.active_control_line_kind != 'CENTER':
-                # 오른쪽 실선 주행 중 남아 있던 중앙선 좌표는 다음 중앙선 주행의
-                # 기준으로 쓰면 안 된다. 전환 프레임은 새 중앙선 트랙의 시작이다.
-                self.last_center_line_x = None
-            target_x = self.target_center_x
-            line_kind = 'CENTER'
-            measured_x = None
-            measure_mode = 'none'
-            center_mask, center_x, center_mode, center_reason = self.find_center_line(
-                white_mask
-            )
-            # 새 중앙선 후보가 점프 판정으로 버려져도, 디버그 화면에서는 왜
-            # 버렸는지 확인할 수 있도록 후보 마스크는 표시한다.
-            if center_mask is not None:
-                line_mask = center_mask
-            if (
-                center_x is not None
-                and self.last_center_line_x is not None
-                and abs(center_x - self.last_center_line_x)
-                > self.center_max_x_jump_px
-            ):
-                center_jump_rejected = True
-                center_reason = (
-                    f'center x jump {self.last_center_line_x:.1f} -> '
-                    f'{center_x:.1f} exceeds {self.center_max_x_jump_px}px'
+            if right_x is None and white_overloaded:
+                # 흰색이 과다하면 중앙선 후보가 노이즈에 끌릴 수 있으므로,
+                # 초록 검증은 잠시 못 하더라도 직전 오른쪽 실선 x 근처의
+                # 선 모양 흰색 덩어리 하나만 사용한다.
+                right_white_fallback_used = True
+                target_x = self.target_right_x
+                line_kind = 'RIGHT'
+                fallback_mask, fallback_x, fallback_mode, fallback_reason = (
+                    self.find_previous_right_white_component(
+                        white_mask, right_candidates
+                    )
                 )
-                center_x = None
-            if center_x is not None:
-                line_mask = center_mask
-                measured_x = center_x
-                measure_mode = center_mode
+                if fallback_mask is not None:
+                    line_mask = fallback_mask
+                measured_x = fallback_x
+                measure_mode = fallback_mode
+                if fallback_x is not None:
+                    reject_reason = (
+                        f'white overload {white_ratio:.3f} >= '
+                        f'{WHITE_OVERLOAD_RATIO:.3f}; using previous-right '
+                        'white component'
+                    )
+                    self.get_logger().warn(
+                        f'Using right white fallback ({reject_reason})',
+                        throttle_duration_sec=1.0,
+                    )
+                else:
+                    reject_reason = (
+                        f'white overload {white_ratio:.3f} >= '
+                        f'{WHITE_OVERLOAD_RATIO:.3f}; {fallback_reason}'
+                    )
+            else:
+                # 오른쪽 실선은 초록 매트가 연속 프레임에서 확인될 때만
+                # 제어권을 받는다. 흰색이 과다하지 않으면 기존대로
+                # 중앙 점선을 사용한다.
+                if self.active_control_line_kind != 'CENTER':
+                    self.last_center_line_x = None
                 target_x = self.target_center_x
                 line_kind = 'CENTER'
-                if right_x is not None:
-                    reject_reason = (
-                        f'right green stabilizing '
-                        f'({self.right_green_stable_count}/'
-                        f'{self.right_green_stable_frames})'
-                    )
-                self.get_logger().warn(
-                    f'Using center line fallback ({reject_reason})',
-                    throttle_duration_sec=1.0,
+                measured_x = None
+                measure_mode = 'none'
+                center_mask, center_x, center_mode, center_reason = (
+                    self.find_center_line(white_mask)
                 )
-            else:
-                reject_reason = f'{reject_reason}; center fallback: {center_reason}'
+                # 점프로 버린 후보도 디버그 화면에는 남겨 원인을 본다.
+                if center_mask is not None:
+                    line_mask = center_mask
+                if (
+                    center_x is not None
+                    and self.last_center_line_x is not None
+                    and abs(center_x - self.last_center_line_x)
+                    > self.center_max_x_jump_px
+                ):
+                    center_jump_rejected = True
+                    center_reason = (
+                        f'center x jump {self.last_center_line_x:.1f} -> '
+                        f'{center_x:.1f} exceeds {self.center_max_x_jump_px}px'
+                    )
+                    center_x = None
+                if center_x is not None:
+                    line_mask = center_mask
+                    measured_x = center_x
+                    measure_mode = center_mode
+                    if right_x is not None:
+                        reject_reason = (
+                            f'right green stabilizing '
+                            f'({self.right_green_stable_count}/'
+                            f'{self.right_green_stable_frames})'
+                        )
+                    self.get_logger().warn(
+                        f'Using center line fallback ({reject_reason})',
+                        throttle_duration_sec=1.0,
+                    )
+                else:
+                    reject_reason = (
+                        f'{reject_reason}; center fallback: {center_reason}'
+                    )
 
         if measured_x is None:
-            # 중앙선도 잠깐 끊기거나, 오른쪽 실선의 10프레임 안정화가 아직 끝나지
-            # 않았으면 새 offset을 만들지 않고 직전 값을 그대로 유지한다.
+            # 중앙선이 끊겼거나 과다 흰색 폴백 덩어리를 못 찾으면
+            # 새 offset을 만들지 않고 직전 값을 그대로 유지한다.
             self.get_logger().warn(
                 f'No active lane line ({reject_reason}); holding last offset',
                 throttle_duration_sec=1.0,
@@ -471,12 +508,17 @@ class TimedLaneOffsetNggNode(Node):
             self.publish_offset(self.last_offset)
             self.publish_debug(
                 msg, bev,
-                'CENTER JUMP HOLD' if center_jump_rejected else 'CENTER LOST HOLD',
+                (
+                    'RIGHT WHITE LOST HOLD' if right_white_fallback_used
+                    else 'CENTER JUMP HOLD' if center_jump_rejected
+                    else 'CENTER LOST HOLD'
+                ),
                 line_mask, None, measure_mode,
                 target_x=target_x, line_kind=line_kind,
                 held_x=(
                     self.last_center_line_x if line_kind == 'CENTER' else None
                 ),
+                white_ratio=white_ratio,
             )
             return
 
@@ -506,7 +548,7 @@ class TimedLaneOffsetNggNode(Node):
             self.publish_offset(self.last_offset)
             self.publish_debug(
                 msg, bev, 'JUMP REJECTED', line_mask, measured_x, measure_mode,
-                raw_offset, target_x, line_kind,
+                raw_offset, target_x, line_kind, white_ratio=white_ratio,
             )
             return
 
@@ -526,11 +568,13 @@ class TimedLaneOffsetNggNode(Node):
         self.publish_debug(
             msg, bev,
             (
-                'OK' if line_kind == 'RIGHT'
+                'RIGHT WHITE FALLBACK' if right_white_fallback_used
+                else 'OK' if line_kind == 'RIGHT'
                 else 'CENTER STEP LIMITED' if center_step_limited
                 else 'CENTER FALLBACK'
             ),
             line_mask, measured_x, measure_mode, raw_offset, target_x, line_kind,
+            white_ratio=white_ratio,
         )
 
     # ======================================================================
@@ -538,11 +582,24 @@ class TimedLaneOffsetNggNode(Node):
     # ======================================================================
     def segment_colors(self, frame):
         """입력을 5색 분류 이미지로 바꾼다. BEV는 이 결과에 적용한다."""
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        ycrcb = cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)
+        hsv = (
+            cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+            if any(item['hsv'] is not None for item in self.color_classes)
+            else None
+        )
+        ycrcb = (
+            cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)
+            if any(item['ycrcb'] is not None for item in self.color_classes)
+            else None
+        )
+        lab = (
+            cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+            if any(item['lab'] is not None for item in self.color_classes)
+            else None
+        )
         segmented = np.zeros_like(frame, dtype=np.uint8)
         for color_class in self.color_classes:
-            mask = class_mask(hsv, ycrcb, color_class)
+            mask = class_mask(hsv, ycrcb, lab, color_class)
             segmented[mask > 0] = color_class['color_bgr']
         return segmented
 
@@ -641,7 +698,40 @@ class TimedLaneOffsetNggNode(Node):
     # ======================================================================
     # 오른쪽 실선 찾기
     # ======================================================================
-    def find_right_solid_line(self, white_mask, green_mask):
+    def collect_right_white_candidates(self, white_mask):
+        """한 프레임의 오른쪽 실선 형상 흰색 덩어리 후보를 모은다."""
+        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
+            white_mask, connectivity=8
+        )
+        candidates = []
+        for label in range(1, num_labels):
+            _x, _y, w, h, area = stats[label]
+            if area < self.min_component_area or h < self.min_line_height_px:
+                continue
+            if w > 0 and (h / float(w)) < self.min_line_aspect_ratio:
+                continue
+
+            component = labels == label
+            if (
+                area <= self.small_compact_max_area
+                and max(w, h) <= self.small_compact_max_side_px
+                and self.component_elongation(component)
+                < self.small_compact_min_elongation
+            ):
+                continue
+
+            component_mask = component.astype(np.uint8) * 255
+            measured_x, measure_mode = self.measure_near_x(component_mask)
+            candidates.append({
+                'mask': component_mask,
+                'area': int(area),
+                'mean_x': float(centroids[label][0]),
+                'measured_x': measured_x,
+                'measure_mode': measure_mode,
+            })
+        return candidates
+
+    def find_right_solid_line(self, white_mask, green_mask, candidates=None):
         """초록 매트가 오른쪽에 붙은 흰 실선을 찾아 (마스크, 측정x, 모드, 사유) 반환.
 
         - 흰색 덩어리 중 크기/모양 필터를 통과한 것만 후보로 본다.
@@ -650,11 +740,10 @@ class TimedLaneOffsetNggNode(Node):
           (중앙 점선은 양옆이 아스팔트라 여기서 걸러진다.)
         - 여러 개면 직전 측정 x에 가장 가까운 것을, 없으면 가장 큰 것을 고른다.
         """
-        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
-            white_mask, connectivity=8
-        )
-        if num_labels <= 1:
-            return None, None, 'none', 'no white component'
+        if candidates is None:
+            candidates = self.collect_right_white_candidates(white_mask)
+        if not candidates:
+            return None, None, 'none', 'no line-shaped component'
 
         kernel_size = self.green_near_distance_px * 2 + 1
         kernel = cv2.getStructuringElement(
@@ -662,59 +751,67 @@ class TimedLaneOffsetNggNode(Node):
         )
         green_bool = green_mask > 0
 
-        best = None  # (score, label)
-        shape_pass = 0
-        for label in range(1, num_labels):
-            x, y, w, h, area = stats[label]
-            if area < self.min_component_area:
-                continue
-            if h < self.min_line_height_px:
-                continue
-            if w > 0 and (h / float(w)) < self.min_line_aspect_ratio:
-                continue
-
-            # 실제 회전 차선은 축 정렬 bbox만 보면 넓어질 수 있으므로
-            # minAreaRect의 긴 변/짧은 변으로 길쭉함을 판단한다. 단, 이
-            # 필터는 작은 객체에만 적용해 큰 대각선 차선을 보호한다.
-            comp = labels == label
-            if (
-                area <= self.small_compact_max_area
-                and max(w, h) <= self.small_compact_max_side_px
-                and self.component_elongation(comp)
-                < self.small_compact_min_elongation
-            ):
-                continue
-            shape_pass += 1
-
-            neighborhood = cv2.dilate(comp.astype(np.uint8), kernel) > 0
+        best = None  # (score, candidate)
+        for candidate in candidates:
+            neighborhood = cv2.dilate(candidate['mask'], kernel) > 0
             green_near = green_bool & neighborhood
             green_count = int(np.count_nonzero(green_near))
             if green_count < self.green_min_pixels:
                 continue
             # 초록이 덩어리보다 오른쪽에 있어야 한다.
             green_mean_x = float(np.nonzero(green_near)[1].mean())
-            comp_mean_x = float(centroids[label][0])
+            comp_mean_x = candidate['mean_x']
             if green_mean_x < comp_mean_x + self.green_right_margin_px:
                 continue
 
             if self.last_line_x is not None:
                 score = -abs(comp_mean_x - self.last_line_x)  # 가까울수록 높은 점수
             else:
-                score = float(area)
+                score = float(candidate['area'])
             if best is None or score > best[0]:
-                best = (score, label)
+                best = (score, candidate)
 
         if best is None:
-            reason = (
-                'no green-backed line' if shape_pass else 'no line-shaped component'
-            )
-            return None, None, 'none', reason
+            return None, None, 'none', 'no green-backed line'
 
-        line_mask = (labels == best[1]).astype(np.uint8) * 255
-        measured_x, mode = self.measure_near_x(line_mask)
+        selected = best[1]
+        line_mask = selected['mask']
+        measured_x = selected['measured_x']
+        mode = selected['measure_mode']
         if measured_x is None:
             return line_mask, None, mode, 'near band empty'
         return line_mask, measured_x, mode, ''
+
+    def find_previous_right_white_component(self, white_mask, candidates=None):
+        """과다 흰색 상황에서 직전 오른쪽 실선 x 근처의 덩어리를 찾는다."""
+        if self.last_line_x is None:
+            return None, None, 'none', 'no previous right line x'
+
+        if candidates is None:
+            candidates = self.collect_right_white_candidates(white_mask)
+        best = None  # (distance, -area, candidate)
+        for candidate in candidates:
+            measured_x = candidate['measured_x']
+            if measured_x is None:
+                continue
+            distance = abs(measured_x - self.last_line_x)
+            if distance > RIGHT_WHITE_FALLBACK_HALF_WIDTH_PX:
+                continue
+
+            score = (distance, -candidate['area'])
+            if best is None or score < best[:2]:
+                best = (distance, -candidate['area'], candidate)
+
+        if best is None:
+            return None, None, 'none', 'no white component near previous right line'
+
+        selected = best[2]
+        return (
+            selected['mask'],
+            selected['measured_x'],
+            selected['measure_mode'],
+            '',
+        )
 
     @staticmethod
     def component_elongation(component_mask):
@@ -932,6 +1029,7 @@ class TimedLaneOffsetNggNode(Node):
     def publish_debug(
         self, src_msg, frame, status, line_mask, measured_x, measure_mode,
         raw_offset=None, target_x=None, line_kind='RIGHT', held_x=None,
+        white_ratio=None,
     ):
         if not (self.debug_view or self.publish_debug_image):
             return
@@ -1004,7 +1102,8 @@ class TimedLaneOffsetNggNode(Node):
             )
 
         color = (0, 255, 0) if status in (
-            'OK', 'CENTER FALLBACK', 'CENTER STEP LIMITED'
+            'OK', 'RIGHT WHITE FALLBACK', 'CENTER FALLBACK',
+            'CENTER STEP LIMITED',
         ) else (0, 0, 255)
         err = '--' if measured_x is None else f'{measured_x - target_x:+.0f}'
         lines = [
@@ -1018,6 +1117,11 @@ class TimedLaneOffsetNggNode(Node):
             f'offset: {raw_offset if raw_offset is not None else "--"} '
             f'(smoothed {self.last_offset:.1f})',
             f'green: min_px={self.green_min_pixels} near={self.green_near_distance_px}',
+            (
+                f'white_ratio: {white_ratio:.3f} '
+                f'(overload >= {WHITE_OVERLOAD_RATIO:.3f})'
+                if white_ratio is not None else ''
+            ),
         ]
         for i, text in enumerate(lines):
             cv2.putText(

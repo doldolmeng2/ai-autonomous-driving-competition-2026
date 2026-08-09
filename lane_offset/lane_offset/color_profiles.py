@@ -86,8 +86,9 @@ def load_color_classes(class_metadata, path=None):
         )
     for color_class in result:
         values = palette[color_class['name']]
-        color_class['hsv'] = values['hsv']
+        color_class['hsv'] = values.get('hsv')
         color_class['ycrcb'] = values.get('ycrcb')
+        color_class['lab'] = values.get('lab')
     return result, name, source
 
 
@@ -98,11 +99,23 @@ def _validated_colors(colors, section):
     for name, values in colors.items():
         if not isinstance(values, dict):
             raise ValueError(f'{section}.{name} must be a mapping')
-        normalized = {'hsv': _validate_ranges(values.get('hsv'), ('h', 's', 'v'), name)}
-        ycrcb = values.get('ycrcb')
-        normalized['ycrcb'] = (
-            _validate_ranges(ycrcb, ('y', 'cr', 'cb'), name) if ycrcb is not None else None
+        normalized = {}
+        color_spaces = (
+            ('hsv', ('h', 's', 'v')),
+            ('ycrcb', ('y', 'cr', 'cb')),
+            ('lab', ('l', 'a', 'b')),
         )
+        for space_name, channels in color_spaces:
+            ranges = values.get(space_name)
+            normalized[space_name] = (
+                _validate_ranges(ranges, channels, name)
+                if ranges is not None else None
+            )
+        if not any(normalized.values()):
+            raise ValueError(
+                f'{section}.{name} must define at least one color space: '
+                'hsv, ycrcb, or lab'
+            )
         result[name] = normalized
     return result
 
@@ -110,7 +123,11 @@ def _validated_colors(colors, section):
 def _validate_ranges(values, channels, color_name):
     if not isinstance(values, dict) or set(values) != set(channels):
         raise ValueError(f'{color_name} must define exactly {channels}')
-    limits = {'h': 179, 's': 255, 'v': 255, 'y': 255, 'cr': 255, 'cb': 255}
+    limits = {
+        'h': 179, 's': 255, 'v': 255,
+        'y': 255, 'cr': 255, 'cb': 255,
+        'l': 255, 'a': 255, 'b': 255,
+    }
     result = {}
     for channel in channels:
         bounds = values[channel]
