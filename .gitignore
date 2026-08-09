@@ -52,3 +52,27 @@ extract_rosbag_rgb.py
 run_requested_5class_experiments.py
 run_segmentation_experiments.py
 skku_mission_rgb_100/
+
+# 세그멘테이션 작업물. 용량이 커서 커밋하지 않는다.
+# (*.db3 는 위에서 이미 무시되지만 metadata.yaml 이 딸려 들어온다)
+bag/
+lane_seg/dataset/
+lane_seg/export/
+
+# PIDNet 공식 레포(574MB, 자체 git). setup_pidnet.sh 가 받아온다.
+lane_seg/PIDNet/
+
+# 최종 모델(models/lane_pidnet_s.pt)만 커밋하고 나머지 체크포인트는 제외
+lane_seg/**/output/
+lane_seg/**/log/
+
+# 데이터셋 제작·학습 도구는 이 브랜치 범위 밖이다.
+# 주행에 필요한 것(노드/런치/모델/추론 래퍼)만 올린다.
+lane_seg/tools/
+lane_seg/pidnet_files/
+lane_seg/README.md
+lane_seg/dsbuild/augment.py
+lane_seg/dsbuild/bagreader.py
+lane_seg/dsbuild/draft.py
+lane_seg/dsbuild/maskio.py
+lane_seg/dsbuild/split.py

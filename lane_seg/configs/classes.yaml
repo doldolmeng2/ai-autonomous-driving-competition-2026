@@ -1,0 +1,70 @@
+# 차선 세그멘테이션 클래스 정의.
+#
+# 마스크 PNG 의 픽셀 값이 곧 여기의 id 다. (0~6, 그리고 ignore_index)
+# color 는 RGB 이며 오직 사람이 보는 오버레이/미리보기 용도다.
+# 학습에 들어가는 마스크에는 색이 없다.
+
+ignore_index: 255
+
+classes:
+  - id: 0
+    name: background
+    color: [30, 30, 30]
+    desc: >
+      주행 판단에 쓰지 않는 것 전부. 트랙 밖(벽, 기둥, 관중)뿐 아니라
+      횡단보도, 정지선, 검은 장애물도 여기 넣는다.
+      카메라가 거의 수직 하향이라 트랙 밖이 잘 안 보이는 대신,
+      이 클래스가 "무시할 것" 역할을 맡는다.
+
+  - id: 1
+    name: road
+    color: [60, 110, 235]
+    desc: 어두운 회색 주행 노면
+
+  - id: 2
+    name: lane_solid
+    color: [235, 40, 40]
+    desc: 도로 위 흰색 실선 (왼쪽/오른쪽 모두)
+
+  - id: 3
+    name: lane_dashed
+    color: [255, 195, 0]
+    desc: 도로 위 흰색 중앙 점선
+
+  - id: 4
+    name: green_mat
+    color: [40, 215, 70]
+    desc: 도로 오른쪽 초록 영역
+
+  - id: 5
+    name: light_gray
+    color: [0, 220, 235]
+    desc: 도로 왼쪽 밝은 회색 영역
+
+  - id: 6
+    name: obstacle_vehicle
+    color: [240, 60, 225]
+    desc: 도로 위에 서 있는 흰색 방해 차량
+
+# ---------------------------------------------------------------------------
+# draft 마스크 자동 생성 설정.
+#
+# lane_offset/config/color_profiles.yaml 의 임계값으로 초안을 만들 때,
+# 어떤 색 이름이 어떤 클래스 id 가 되는지를 정한다.
+#
+# 임계값은 실선/점선을 구분하지 못하고 흰색 방해 차량도 흰색으로 잡는다.
+# 그래서 흰색은 전부 lane_solid 로 두고, 점선과 방해 차량은 검수 GUI 에서
+# 컴포넌트 클릭 한 번으로 옮긴다.
+# ---------------------------------------------------------------------------
+draft:
+  color_to_class:
+    white: lane_solid
+    green: green_mat
+    light_gray: light_gray
+    dark_gray: road
+
+  # 여러 임계값에 동시에 걸린 픽셀의 우선순위. 앞에 있을수록 이긴다.
+  # timed_lane_offset_node.segment_colors() 의 덮어쓰기 순서
+  # (white -> light_gray -> dark_gray -> green, 뒤가 이김) 와 동일하게 맞췄다.
+  # 그래야 draft 가 지금 디버그 화면에서 보던 것과 같은 결과로 나온다.
+  priority: [green, dark_gray, light_gray, white]
