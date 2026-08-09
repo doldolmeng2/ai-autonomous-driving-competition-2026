@@ -1,18 +1,18 @@
-"""seg_lane_main.launch.py
+"""PIDNet-based timed lane driving launch.
 
 PIDNet 세그멘테이션 모델로 차선을 인식한다(lane_offset/seg_lane_offset_node).
 
 lane_main / drive_control 은 그대로다. 인식 방식만 바뀐다.
 
 사용:
-    ros2 launch lane_main seg_lane_main.launch.py
+    ros2 launch lane_main timed_lane_main.launch.py
 
     # 다른 모델로
-    ros2 launch lane_main seg_lane_main.launch.py \
+    ros2 launch lane_main timed_lane_main.launch.py \
         model_path:=/path/to/best.pt dataset_info:=/path/to/dataset_info.json
 
     # 디버그 화면 켜기
-    ros2 launch lane_main seg_lane_main.launch.py debug_view:=true
+    ros2 launch lane_main timed_lane_main.launch.py debug_view:=true
 
 """
 
@@ -35,6 +35,14 @@ from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
 
+PROJECT_ROOT = Path(
+    '/home/hailab/osy/260801/ai-autonomous-driving-competition-2026'
+)
+LANE_SEG_ROOT = PROJECT_ROOT / 'lane_seg'
+DEFAULT_MODEL_PATH = LANE_SEG_ROOT / 'models' / 'lane_pidnet_s.pt'
+DEFAULT_DATASET_INFO = LANE_SEG_ROOT / 'models' / 'dataset_info.json'
+
+
 def start_after_readiness(actions):
     def handle_exit(event, _context):
         if event.returncode == 0:
@@ -50,19 +58,18 @@ def start_after_readiness(actions):
 def generate_launch_description():
     sensor_topic_share = Path(get_package_share_directory('sensor_topic'))
 
-    # 빈 문자열이면 노드가 자기 기본 경로(lane_seg/models/)를 쓴다.
     arguments = [
         DeclareLaunchArgument(
-            'model_path', default_value='',
-            description='학습된 .pt 경로. 비우면 lane_seg/models/lane_pidnet_s.pt',
+            'model_path', default_value=str(DEFAULT_MODEL_PATH),
+            description='PIDNet 학습 가중치 경로',
         ),
         DeclareLaunchArgument(
-            'dataset_info', default_value='',
-            description='모델과 짝인 dataset_info.json. 비우면 lane_seg/models/ 아래',
+            'dataset_info', default_value=str(DEFAULT_DATASET_INFO),
+            description='PIDNet 클래스 정의 경로',
         ),
         DeclareLaunchArgument(
-            'lane_seg_root', default_value='',
-            description='lane_seg 폴더 경로. 비우면 저장소 안에서 찾는다',
+            'lane_seg_root', default_value=str(LANE_SEG_ROOT),
+            description='lane_seg 패키지 루트 경로',
         ),
         DeclareLaunchArgument('device', default_value='cuda'),
         DeclareLaunchArgument(
@@ -95,8 +102,6 @@ def generate_launch_description():
         Node(
             package='lane_offset',
             executable='seg_lane_offset_node',
-            # 상속 때문에 기본 노드 이름이 timed_lane_offset_node_ngg 라서
-            # 기존 노드와 겹친다. 여기서 바꿔 준다.
             name='seg_lane_offset_node',
             output='screen',
             parameters=[{

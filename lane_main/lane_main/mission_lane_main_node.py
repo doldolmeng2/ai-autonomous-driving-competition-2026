@@ -17,7 +17,7 @@ LANE_CHANGE_COMPLETE_TOPIC = '/lane_change_complete'
 MOTOR_CONTROL_TOPIC = '/motor_control'
 
 ######## 최대 조향각(angle임. +-45도) 및 속도(PWM. 0~255) ########
-BASE_SPEED = 200
+BASE_SPEED = 255
 MAX_STEER = 45
 ##############################################################
 

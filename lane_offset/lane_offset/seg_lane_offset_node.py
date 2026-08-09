@@ -68,9 +68,10 @@ SEGMENTATION_OVERLAY_ALPHA = 0.55
 PROCESSING_RATE_HZ = 30.0
 LATENCY_LOG_PERIOD_SEC = 1.0
 
-# lane_offset/lane_offset/seg_lane_offset_node.py -> 저장소 루트 -> lane_seg
-# colcon 이 symlink 설치라 소스 위치가 그대로 잡힌다. 아니면 -p 로 지정할 것.
-DEFAULT_LANE_SEG = Path(__file__).resolve().parents[2] / 'lane_seg'
+DEFAULT_PROJECT_ROOT = Path(
+    '/home/hailab/osy/260801/ai-autonomous-driving-competition-2026'
+)
+DEFAULT_LANE_SEG = DEFAULT_PROJECT_ROOT / 'lane_seg'
 
 
 class SegLaneOffsetNode(TimedLaneOffsetNggNode):
