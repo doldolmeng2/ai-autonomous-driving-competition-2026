@@ -1,14 +1,17 @@
 """YOLOv8 ONNX traffic-light detector for the mission lane pipeline."""
 
+import time
 from pathlib import Path
 
 import cv2
 import numpy as np
+import onnxruntime as ort
 import rclpy
+import torch
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
-from std_msgs.msg import Int16
+from std_msgs.msg import Int16MultiArray
 
 
 IMAGE_TOPIC = '/camera/low/image_raw'
@@ -19,15 +22,16 @@ STATE_GREEN_LIGHT = 1
 STATE_NO_LIGHT = 2
 
 CONFIDENCE_THRESHOLD = 0.7
-FRAME_INTERVAL = 5
+FRAME_INTERVAL = 1
 INPUT_SIZE = 640
 RED_CLASS_ID = 0
 GREEN_CLASS_ID = 1
 NO_LIGHT_CLASS_ID = 2
+CUDA_DEVICE_ID = 0
 
 
 class TrafficLightYoloNode(Node):
-    """Run a YOLOv8 ONNX model every N frames and publish light state."""
+    """Run YOLO and publish ``[state, bbox_width_px, bbox_height_px]``."""
 
     def __init__(self):
         super().__init__('traffic_light_yolo_node')
@@ -38,6 +42,7 @@ class TrafficLightYoloNode(Node):
         self.declare_parameter('confidence_threshold', CONFIDENCE_THRESHOLD)
         self.declare_parameter('frame_interval', FRAME_INTERVAL)
         self.declare_parameter('input_size', INPUT_SIZE)
+        self.declare_parameter('cuda_device_id', CUDA_DEVICE_ID)
         self.declare_parameter('red_class_id', RED_CLASS_ID)
         self.declare_parameter('green_class_id', GREEN_CLASS_ID)
         self.declare_parameter('no_light_class_id', NO_LIGHT_CLASS_ID)
@@ -52,6 +57,9 @@ class TrafficLightYoloNode(Node):
             1, int(self.get_parameter('frame_interval').value)
         )
         self.input_size = max(32, int(self.get_parameter('input_size').value))
+        self.cuda_device_id = max(
+            0, int(self.get_parameter('cuda_device_id').value)
+        )
         self.red_class_id = int(self.get_parameter('red_class_id').value)
         self.green_class_id = int(self.get_parameter('green_class_id').value)
         self.no_light_class_id = int(
@@ -67,19 +75,16 @@ class TrafficLightYoloNode(Node):
             raise FileNotFoundError(
                 f'YOLOv8 traffic-light ONNX model not found: {self.model_path}'
             )
-        try:
-            self.net = cv2.dnn.readNetFromONNX(str(self.model_path))
-        except cv2.error as error:
-            raise RuntimeError(
-                f'Failed to load traffic-light ONNX model: {self.model_path}'
-            ) from error
+        self._setup_cuda_session()
 
         qos = QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
             depth=1,
             reliability=ReliabilityPolicy.BEST_EFFORT,
         )
-        self.state_pub = self.create_publisher(Int16, self.state_topic, 10)
+        self.state_pub = self.create_publisher(
+            Int16MultiArray, self.state_topic, 10
+        )
         self.create_subscription(Image, self.image_topic, self.image_callback, qos)
         self.frame_count = 0
         self.last_state = None
@@ -87,8 +92,102 @@ class TrafficLightYoloNode(Node):
         self.get_logger().info(
             f'YOLO traffic light ready: model={self.model_path}, '
             f'image={self.image_topic}, state={self.state_topic}, '
-            f'every={self.frame_interval} frames, '
-            f'confidence>={self.confidence_threshold:.2f}'
+            f'every={self.frame_interval} frames, input={self.input_size}x'
+            f'{self.input_size}, provider=CUDAExecutionProvider:'
+            f'{self.cuda_device_id}, confidence>={self.confidence_threshold:.2f}'
+        )
+
+    def _setup_cuda_session(self):
+        """Load the ONNX model with CUDA 12/cuDNN libraries from PyTorch."""
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                'PyTorch CUDA is unavailable; refusing to start YOLO on CPU'
+            )
+        if self.cuda_device_id >= torch.cuda.device_count():
+            raise RuntimeError(
+                f'CUDA device {self.cuda_device_id} is unavailable; '
+                f'device_count={torch.cuda.device_count()}'
+            )
+
+        # 이 프로세스에서도 PyTorch의 CUDA 12/cuDNN 9 라이브러리를 먼저
+        # 로드한다. 시스템 CUDA 11.8보다 pip의 PyTorch 라이브러리를 우선한다.
+        try:
+            ort.preload_dlls(directory='')
+            session_options = ort.SessionOptions()
+            session_options.graph_optimization_level = (
+                ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            )
+            self.session = ort.InferenceSession(
+                str(self.model_path),
+                sess_options=session_options,
+                providers=[
+                    (
+                        'CUDAExecutionProvider',
+                        {'device_id': self.cuda_device_id},
+                    ),
+                    # CUDA가 지원하지 않는 일부 shape/memory 연산만 CPU에서
+                    # 처리할 수 있게 두되, 주 Provider는 아래에서 CUDA로 강제한다.
+                    'CPUExecutionProvider',
+                ],
+            )
+        except Exception as error:
+            raise RuntimeError(
+                f'Failed to load traffic-light ONNX model with CUDA: '
+                f'{self.model_path}: {error}'
+            ) from error
+
+        providers = self.session.get_providers()
+        if not providers or providers[0] != 'CUDAExecutionProvider':
+            raise RuntimeError(
+                f'CUDAExecutionProvider is not active: {providers}; '
+                'refusing silent CPU fallback'
+            )
+
+        inputs = self.session.get_inputs()
+        if len(inputs) != 1:
+            raise RuntimeError(
+                f'Expected one YOLO input, got {len(inputs)}'
+            )
+        model_input = inputs[0]
+        if model_input.type != 'tensor(float)':
+            raise RuntimeError(
+                f'Expected float32 YOLO input, got {model_input.type}'
+            )
+        if len(model_input.shape) != 4:
+            raise RuntimeError(
+                f'Expected NCHW YOLO input, got {model_input.shape}'
+            )
+        fixed_height = model_input.shape[2]
+        fixed_width = model_input.shape[3]
+        if (
+            isinstance(fixed_height, int)
+            and isinstance(fixed_width, int)
+            and (fixed_height, fixed_width)
+            != (self.input_size, self.input_size)
+        ):
+            raise RuntimeError(
+                f'Configured input {self.input_size}x{self.input_size} does not '
+                f'match ONNX input {fixed_width}x{fixed_height}'
+            )
+        self.input_name = model_input.name
+        self.output_names = [output.name for output in self.session.get_outputs()]
+
+        dummy = np.zeros(
+            (1, 3, self.input_size, self.input_size), dtype=np.float32
+        )
+        warmup_started = time.monotonic()
+        try:
+            self.session.run(self.output_names, {self.input_name: dummy})
+        except Exception as error:
+            raise RuntimeError(
+                f'YOLO CUDA warm-up failed: {error}'
+            ) from error
+        self.get_logger().info(
+            f'ONNX Runtime CUDA ready: ORT={ort.__version__}, '
+            f'torch={torch.__version__}, torch_cuda={torch.version.cuda}, '
+            f'GPU={torch.cuda.get_device_name(self.cuda_device_id)}, '
+            f'providers={providers}, warm-up='
+            f'{time.monotonic() - warmup_started:.3f}s'
         )
 
     def image_callback(self, msg):
@@ -102,14 +201,14 @@ class TrafficLightYoloNode(Node):
             return
 
         try:
-            state, confidence = self.infer_state(frame)
-        except (cv2.error, ValueError) as error:
+            state, confidence, bbox_size = self.infer_state(frame)
+        except Exception as error:
             self.get_logger().error(
                 f'Traffic-light inference failed: {error}',
                 throttle_duration_sec=2.0,
             )
-            state, confidence = STATE_NO_LIGHT, 0.0
-        self.publish_state(state, confidence)
+            state, confidence, bbox_size = STATE_NO_LIGHT, 0.0, (0, 0)
+        self.publish_state(state, confidence, bbox_size)
 
     def infer_state(self, frame):
         blob = cv2.dnn.blobFromImage(
@@ -119,21 +218,29 @@ class TrafficLightYoloNode(Node):
             swapRB=True,
             crop=False,
         )
-        self.net.setInput(blob)
-        output = self.net.forward()
-        if isinstance(output, (list, tuple)):
-            if not output:
-                return STATE_NO_LIGHT, 0.0
-            output = output[0]
+        outputs = self.session.run(
+            self.output_names, {self.input_name: blob}
+        )
+        if not outputs:
+            return STATE_NO_LIGHT, 0.0, (0, 0)
+        output = outputs[0]
         predictions = self.normalize_predictions(output)
         if predictions.size == 0:
-            return STATE_NO_LIGHT, 0.0
+            return STATE_NO_LIGHT, 0.0, (0, 0)
 
         # 일부 end-to-end ONNX export는 [x1, y1, x2, y2, score, class_id]를 낸다.
         if predictions.shape[1] == 6:
             confidences = predictions[:, 4]
             class_ids = np.rint(predictions[:, 5]).astype(np.int32)
-            return self.state_from_detections(class_ids, confidences)
+            state, confidence, index = self.select_detection(
+                class_ids, confidences
+            )
+            bbox_size = self.bbox_size_in_frame(
+                predictions[index, :4] if index is not None else None,
+                frame.shape,
+                xyxy=True,
+            )
+            return state, confidence, bbox_size
 
         score_start = 4
         score_end = score_start + self.class_count
@@ -144,7 +251,13 @@ class TrafficLightYoloNode(Node):
         class_scores = predictions[:, score_start:score_end]
         class_ids = np.argmax(class_scores, axis=1).astype(np.int32)
         confidences = class_scores[np.arange(len(class_scores)), class_ids]
-        return self.state_from_detections(class_ids, confidences)
+        state, confidence, index = self.select_detection(class_ids, confidences)
+        bbox_size = self.bbox_size_in_frame(
+            predictions[index, :4] if index is not None else None,
+            frame.shape,
+            xyxy=False,
+        )
+        return state, confidence, bbox_size
 
     def normalize_predictions(self, output):
         predictions = np.asarray(output, dtype=np.float32)
@@ -162,30 +275,59 @@ class TrafficLightYoloNode(Node):
             predictions = predictions.T
         return predictions
 
-    def state_from_detections(self, class_ids, confidences):
-        red_confidence = self.max_class_confidence(
-            class_ids, confidences, self.red_class_id
-        )
-        green_confidence = self.max_class_confidence(
-            class_ids, confidences, self.green_class_id
-        )
-
+    def select_detection(self, class_ids, confidences):
         # 빨강과 초록이 동시에 임계값을 넘으면 안전을 위해 빨강을 우선한다.
-        if red_confidence >= self.confidence_threshold:
-            return STATE_RED_LIGHT, red_confidence
-        if green_confidence >= self.confidence_threshold:
-            return STATE_GREEN_LIGHT, green_confidence
-        # no_light 검출 또는 모든 클래스가 임계값 미만이면 모두 2이다.
-        return STATE_NO_LIGHT, 0.0
+        for class_id, state in (
+            (self.red_class_id, STATE_RED_LIGHT),
+            (self.green_class_id, STATE_GREEN_LIGHT),
+            (self.no_light_class_id, STATE_NO_LIGHT),
+        ):
+            indices = np.flatnonzero(
+                (class_ids == class_id)
+                & (confidences >= self.confidence_threshold)
+            )
+            if indices.size:
+                best_index = int(indices[np.argmax(confidences[indices])])
+                return state, float(confidences[best_index]), best_index
+        # 모든 클래스가 임계값 미만이면 no_light와 빈 bbox를 보낸다.
+        return STATE_NO_LIGHT, 0.0, None
 
-    @staticmethod
-    def max_class_confidence(class_ids, confidences, class_id):
-        selected = confidences[class_ids == class_id]
-        return float(np.max(selected)) if selected.size else 0.0
+    def state_from_detections(self, class_ids, confidences):
+        """Return the legacy state/confidence pair for callers and tests."""
+        state, confidence, _index = self.select_detection(
+            class_ids, confidences
+        )
+        return state, confidence
 
-    def publish_state(self, state, confidence=0.0):
-        msg = Int16()
-        msg.data = int(state)
+    def bbox_size_in_frame(self, box, frame_shape, *, xyxy):
+        """Convert a selected model-space box to source-frame pixel size."""
+        if box is None:
+            return 0, 0
+
+        box = np.asarray(box, dtype=np.float32)
+        if xyxy:
+            model_width = max(0.0, float(box[2] - box[0]))
+            model_height = max(0.0, float(box[3] - box[1]))
+        else:
+            model_width = max(0.0, float(box[2]))
+            model_height = max(0.0, float(box[3]))
+
+        # 일반 YOLO export는 input_size 픽셀 좌표를 사용한다. 일부 export가
+        # 0~1 정규화 좌표를 내는 경우도 함께 처리한다.
+        normalized = bool(np.max(np.abs(box)) <= 2.0)
+        source_extent = 1.0 if normalized else float(self.input_size)
+        frame_height, frame_width = frame_shape[:2]
+        width = int(round(model_width * frame_width / source_extent))
+        height = int(round(model_height * frame_height / source_extent))
+        return (
+            int(np.clip(width, 0, frame_width)),
+            int(np.clip(height, 0, frame_height)),
+        )
+
+    def publish_state(self, state, confidence=0.0, bbox_size=(0, 0)):
+        bbox_width, bbox_height = bbox_size
+        msg = Int16MultiArray()
+        msg.data = [int(state), int(bbox_width), int(bbox_height)]
         self.state_pub.publish(msg)
         if state != self.last_state:
             label = {
@@ -194,7 +336,9 @@ class TrafficLightYoloNode(Node):
                 STATE_NO_LIGHT: 'no_light',
             }[state]
             self.get_logger().info(
-                f'Traffic light: {label} state={state} confidence={confidence:.3f}'
+                f'Traffic light: {label} state={state} '
+                f'confidence={confidence:.3f} '
+                f'bbox={bbox_width}x{bbox_height}px'
             )
             self.last_state = state
 

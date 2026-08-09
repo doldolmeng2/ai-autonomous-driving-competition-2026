@@ -5,22 +5,26 @@
 | Node | Subscribe | Publish |
 | --- | --- | --- |
 | `seg_lane_offset_node` | `/camera/high/image_raw` | `/lane_offset` |
-| `mission_lane_offset_node` | `/lane_info`, `/camera/high/image_raw` | `/lane_offset` |
+| `mission_lane_offset_node` | `/lane_info`, `/camera/high/image_raw` | `/lane_offset`, `/mission_lane/cycle` |
 | `lane_offset_debug_viewer_node` | `/lane_offset/debug_image` | OpenCV window |
 
 `mission_lane_offset_node`에는 일반 주행 노드의 BEV, PIDNet 클래스 경계
 실선 검출, 중앙 점선 fallback, 근접 x 측정, offset 매핑 파라미터와 구현을
 독립적인 복사본으로 넣었다. 이후 한쪽 파일을 변경해도 다른 노드에는 자동으로
 반영되지 않는다. 미션 복사본에는 `/lane_info`에 따른 1/2차로 선택과 목적 차로
-경계선을 찾을 때까지 유지하는 차선 변경 조향이 추가되어 있다. 2차로는 오른쪽
-초록 경계선을 우선하고, 보이지 않으면 중앙 점선을 사용한다. 1차로도 같은
-알고리즘으로 왼쪽 밝은 회색 경계선과 중앙 점선을 사용한다.
+경계선을 찾을 때까지 유지하는 차선 변경 조향이 추가되어 있다. 2차로는 PIDNet의
+`lane_solid` 후보 중 가장 오른쪽 목표 실선을 우선하고, 보이지 않으면 중앙 점선을
+사용한다. 1차로는 `lane_solid` 후보 중 가장 왼쪽 목표 실선을 사용한다. 차선 변경
+첫 0.5초는 목표 실선을 무시하고 고정 조향하며, 이후 `2->1` 변경 완료는 왼쪽
+목표 실선을 2프레임 연속 확인할 때 판정한다. `1->2`의 오른쪽 목표 실선도
+2프레임 연속 확인할 때 판정한다.
 
 PDF flow:
 
 ```text
 timed:   /camera/high/image_raw -> lane_offset -> /lane_offset
-mission: /lane_info + /camera/high/image_raw -> lane_offset -> /lane_offset
+mission: /lane_info + /camera/high/image_raw
+         -> lane_offset -> /lane_offset + /mission_lane/cycle
 ```
 
 ## mission_lane_offset_node의 바깥 차선 배제

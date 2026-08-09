@@ -93,6 +93,34 @@ void stopAll() {
   setDrive(0);
 }
 
+void initializeSteeringPosition() {
+  // 초기화 중에는 주행 모터가 절대 움직이지 않도록 한다.
+  setDrive(0);
+
+  // 왼쪽으로 2초
+  setSteer(-MAX_STEER_PWM);
+  delay(LEFT_END_TIME_MS);
+
+  // 방향을 바로 반전하지 않고 잠시 정지
+  setSteer(0);
+  delay(STEER_SETTLE_TIME_MS);
+
+  // 왼쪽 끝에서 오른쪽으로 0.45초 이동
+  setSteer(MAX_STEER_PWM);
+  delay(LEFT_TO_CENTER_TIME_MS);
+
+  // 조향 정지
+  setSteer(0);
+  delay(STEER_SETTLE_TIME_MS);
+
+  // 초기화 중 ROS에서 들어온 오래된 명령 제거
+  while (Serial.available() > 0) {
+    Serial.read();
+  }
+  commandLength = 0;
+  discardCommandUntilNewline = false;
+}
+
 void processCommand() {
   commandBuffer[commandLength] = '\0';
   int steer = 0;
@@ -213,6 +241,8 @@ void setup() {
   }
 
   stopAll();
+  initializeSteeringPosition();
+
   lastCommandAt = millis();
   lastSensorAt = millis();
 }

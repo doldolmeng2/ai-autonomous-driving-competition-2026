@@ -41,13 +41,17 @@ Timed lane driving:
 Mission lane driving:
 
 ```text
-/camera/low/image_raw + /lane_offset
+/camera/low/image_raw
+-> lane_main/traffic_light_yolo_node
+-> /traffic_light_state
+
+/mission_lane/cycle + /traffic_light_state + /scan
 -> lane_main/mission_lane_main_node
 -> /lane_info + /motor_control
 
 /lane_info + /camera/high/image_raw
 -> lane_offset/mission_lane_offset_node
--> /lane_offset
+-> /lane_offset + /mission_lane/cycle
 ```
 
 Parking:
@@ -132,6 +136,8 @@ ros2 launch sensor_utils bag_visualization.launch.py
 | `/manual_controller/joy` | `sensor_msgs/Joy` |
 | `/lane_info` | `std_msgs/Int16` |
 | `/lane_offset` | `std_msgs/Int16` |
+| `/mission_lane/cycle` | `std_msgs/Int64MultiArray` (`[offset, camera_callback_start_ns]`) |
+| `/traffic_light_state` | `std_msgs/Int16MultiArray` (`[state, bbox_width_px, bbox_height_px]`) |
 | `/motor_control` | `std_msgs/Int16MultiArray` |
 | `/arduino/motor_command` | `std_msgs/Int16MultiArray` |
 

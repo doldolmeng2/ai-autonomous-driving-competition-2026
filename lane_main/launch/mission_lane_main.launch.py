@@ -10,7 +10,7 @@ PIDNet 세그멘테이션 모델로 차선을 인식한다.
     ros2 launch lane_main mission_lane_main.launch.py \
         model_path:=/path/to/best.pt dataset_info:=/path/to/dataset_info.json
 
-    # 디버그 화면 켜기
+    # 디버그 화면 켜기(기본값은 꺼짐)
     ros2 launch lane_main mission_lane_main.launch.py debug_view:=true
 """
 
@@ -39,8 +39,13 @@ PROJECT_ROOT = Path(
 LANE_SEG_ROOT = PROJECT_ROOT / 'lane_seg'
 DEFAULT_MODEL_PATH = LANE_SEG_ROOT / 'models' / 'lane_pidnet_s.pt'
 DEFAULT_DATASET_INFO = LANE_SEG_ROOT / 'models' / 'dataset_info.json'
-DEFAULT_TRAFFIC_LIGHT_MODEL_PATH = (
-    PROJECT_ROOT / 'lane_main' / 'models' / 'traffic_light.onnx'
+TRAFFIC_LIGHT_MODEL_CANDIDATES = (
+    PROJECT_ROOT / 'lane_main' / 'models' / 'traffic_light.onnx',
+    PROJECT_ROOT / 'lane_main' / 'lane_main' / 'traffic_light.onnx',
+)
+DEFAULT_TRAFFIC_LIGHT_MODEL_PATH = next(
+    (path for path in TRAFFIC_LIGHT_MODEL_CANDIDATES if path.is_file()),
+    TRAFFIC_LIGHT_MODEL_CANDIDATES[0],
 )
 
 
@@ -80,12 +85,20 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'traffic_light_confidence',
             default_value='0.7',
-            description='red_light/green_light 최소 신뢰도',
+            description='신호등 클래스 최소 신뢰도',
         ),
         DeclareLaunchArgument(
             'traffic_light_frame_interval',
-            default_value='5',
+            default_value='1',
             description='신호등 추론 및 상태 발행 프레임 간격',
+        ),
+        DeclareLaunchArgument(
+            'traffic_light_input_size', default_value='640',
+            description='고정 YOLO ONNX 입력 한 변의 픽셀 수',
+        ),
+        DeclareLaunchArgument(
+            'traffic_light_cuda_device_id', default_value='0',
+            description='YOLO ONNX Runtime CUDA 장치 번호',
         ),
         DeclareLaunchArgument(
             'traffic_light_red_class_id', default_value='0',
@@ -110,7 +123,9 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'debug_view', default_value='false',
-            description='OpenCV 디버그 창. 주행 중에는 끄는 게 좋다',
+            description=(
+                '메인 노드 및 PIDNet 추론 결과 OpenCV 디버그 창 표시'
+            ),
         ),
     ]
 
@@ -141,6 +156,14 @@ def generate_launch_description():
                 ),
                 'frame_interval': ParameterValue(
                     LaunchConfiguration('traffic_light_frame_interval'),
+                    value_type=int,
+                ),
+                'input_size': ParameterValue(
+                    LaunchConfiguration('traffic_light_input_size'),
+                    value_type=int,
+                ),
+                'cuda_device_id': ParameterValue(
+                    LaunchConfiguration('traffic_light_cuda_device_id'),
                     value_type=int,
                 ),
                 'red_class_id': ParameterValue(

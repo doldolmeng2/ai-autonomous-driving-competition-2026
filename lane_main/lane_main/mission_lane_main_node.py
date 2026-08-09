@@ -6,13 +6,13 @@ import rclpy
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.node import Node
 from sensor_msgs.msg import Image, LaserScan
-from std_msgs.msg import Int16, Int16MultiArray
+from std_msgs.msg import Int16, Int16MultiArray, Int64MultiArray
 
 
 HIGH_IMAGE_TOPIC = '/camera/high/image_raw'
 TRAFFIC_LIGHT_STATE_TOPIC = '/traffic_light_state'
 SCAN_TOPIC = '/scan'
-LANE_OFFSET_TOPIC = '/lane_offset'
+LANE_CYCLE_TOPIC = '/mission_lane/cycle'
 LANE_INFO_TOPIC = '/lane_info'
 LANE_CHANGE_COMPLETE_TOPIC = '/lane_change_complete'
 MOTOR_CONTROL_TOPIC = '/motor_control'
@@ -48,28 +48,19 @@ LANE_CHANGE_MAX_PER_DIRECTION = 1
 
 
 ##################### 신호등 관련 파라미터 ######################
-DEBUG_VIEW = True
-STOP_LINE_DEBUG_WINDOW_NAME = 'mission_lane_stop_line_mask'
+DEBUG_VIEW = False
+TRAFFIC_DEBUG_WINDOW_NAME = 'mission_lane_traffic_light'
 LIDAR_DEBUG_WINDOW_NAME = 'mission_lane_lidar_debug'
 LIDAR_DEBUG_IMAGE_SIZE = 640
 LIDAR_DEBUG_MAX_RANGE_M = 2.0
 GREEN_STRAIGHT_DURATION_SEC = 3.0
+TRAFFIC_LIGHT_STOP_BBOX_WIDTH_PX = 80
+TRAFFIC_LIGHT_STOP_BBOX_HEIGHT_PX = 80
 
 TRAFFIC_LIGHT_RED = 0
 TRAFFIC_LIGHT_GREEN = 1
 TRAFFIC_LIGHT_NO_LIGHT = 2
 
-# 빨간불 확인 뒤 상단 카메라 영상에서 넓고 두꺼운 흰색 가로선만 찾는다.
-STOP_LINE_ROI_Y_MIN_RATIO = 0.45
-STOP_LINE_ROI_Y_MAX_RATIO = 0.95
-STOP_LINE_ROI_X_MIN_RATIO = 0.05
-STOP_LINE_ROI_X_MAX_RATIO = 0.95
-STOP_LINE_WHITE_SATURATION_MAX = 70
-STOP_LINE_WHITE_VALUE_MIN = 150
-STOP_LINE_MIN_WIDTH_RATIO = 0.45
-STOP_LINE_MIN_HEIGHT_PX = 8
-STOP_LINE_MIN_ASPECT_RATIO = 5.0
-STOP_LINE_CONFIRM_FRAMES = 3
 ###############################################################
 
 
@@ -79,9 +70,9 @@ class MissionLaneMainNode(Node):
 
     PDF flow:
         /camera/high/image_raw
-        /traffic_light_state
+        /traffic_light_state: [state, bbox_width_px, bbox_height_px]
         /scan
-        /lane_offset
+        /mission_lane/cycle: [lane_offset, camera_callback_start_ns]
             -> mission_lane_main_node
             -> /lane_info, /motor_control
     """
@@ -128,7 +119,7 @@ class MissionLaneMainNode(Node):
         )
         self.declare_parameter('debug_view', DEBUG_VIEW)
         self.declare_parameter(
-            'stop_line_debug_window_name', STOP_LINE_DEBUG_WINDOW_NAME
+            'traffic_debug_window_name', TRAFFIC_DEBUG_WINDOW_NAME
         )
         self.declare_parameter('lidar_debug_window_name', LIDAR_DEBUG_WINDOW_NAME)
         self.declare_parameter('lidar_debug_image_size', LIDAR_DEBUG_IMAGE_SIZE)
@@ -139,35 +130,12 @@ class MissionLaneMainNode(Node):
             'green_straight_duration_sec', GREEN_STRAIGHT_DURATION_SEC
         )
         self.declare_parameter(
-            'stop_line_roi_y_min_ratio', STOP_LINE_ROI_Y_MIN_RATIO
+            'traffic_light_stop_bbox_width_px',
+            TRAFFIC_LIGHT_STOP_BBOX_WIDTH_PX,
         )
         self.declare_parameter(
-            'stop_line_roi_y_max_ratio', STOP_LINE_ROI_Y_MAX_RATIO
-        )
-        self.declare_parameter(
-            'stop_line_roi_x_min_ratio', STOP_LINE_ROI_X_MIN_RATIO
-        )
-        self.declare_parameter(
-            'stop_line_roi_x_max_ratio', STOP_LINE_ROI_X_MAX_RATIO
-        )
-        self.declare_parameter(
-            'stop_line_white_saturation_max',
-            STOP_LINE_WHITE_SATURATION_MAX,
-        )
-        self.declare_parameter(
-            'stop_line_white_value_min', STOP_LINE_WHITE_VALUE_MIN
-        )
-        self.declare_parameter(
-            'stop_line_min_width_ratio', STOP_LINE_MIN_WIDTH_RATIO
-        )
-        self.declare_parameter(
-            'stop_line_min_height_px', STOP_LINE_MIN_HEIGHT_PX
-        )
-        self.declare_parameter(
-            'stop_line_min_aspect_ratio', STOP_LINE_MIN_ASPECT_RATIO
-        )
-        self.declare_parameter(
-            'stop_line_confirm_frames', STOP_LINE_CONFIRM_FRAMES
+            'traffic_light_stop_bbox_height_px',
+            TRAFFIC_LIGHT_STOP_BBOX_HEIGHT_PX,
         )
 
         self.base_speed = int(self.get_parameter('base_speed').value)
@@ -219,8 +187,8 @@ class MissionLaneMainNode(Node):
             int(self.get_parameter('lane_change_max_per_direction').value),
         )
         self.debug_view = bool(self.get_parameter('debug_view').value)
-        self.stop_line_debug_window_name = str(
-            self.get_parameter('stop_line_debug_window_name').value
+        self.traffic_debug_window_name = str(
+            self.get_parameter('traffic_debug_window_name').value
         )
         self.lidar_debug_window_name = str(
             self.get_parameter('lidar_debug_window_name').value
@@ -236,41 +204,13 @@ class MissionLaneMainNode(Node):
             0.0,
             float(self.get_parameter('green_straight_duration_sec').value),
         )
-        self.stop_line_roi_y_min_ratio = float(np.clip(
-            self.get_parameter('stop_line_roi_y_min_ratio').value, 0.0, 0.95
-        ))
-        self.stop_line_roi_y_max_ratio = float(np.clip(
-            self.get_parameter('stop_line_roi_y_max_ratio').value,
-            self.stop_line_roi_y_min_ratio + 0.05,
-            1.0,
-        ))
-        self.stop_line_roi_x_min_ratio = float(np.clip(
-            self.get_parameter('stop_line_roi_x_min_ratio').value, 0.0, 0.95
-        ))
-        self.stop_line_roi_x_max_ratio = float(np.clip(
-            self.get_parameter('stop_line_roi_x_max_ratio').value,
-            self.stop_line_roi_x_min_ratio + 0.05,
-            1.0,
-        ))
-        self.stop_line_white_saturation_max = int(np.clip(
-            self.get_parameter('stop_line_white_saturation_max').value,
-            0,
-            255,
-        ))
-        self.stop_line_white_value_min = int(np.clip(
-            self.get_parameter('stop_line_white_value_min').value, 0, 255
-        ))
-        self.stop_line_min_width_ratio = float(np.clip(
-            self.get_parameter('stop_line_min_width_ratio').value, 0.05, 1.0
-        ))
-        self.stop_line_min_height_px = max(
-            1, int(self.get_parameter('stop_line_min_height_px').value)
+        self.traffic_light_stop_bbox_width_px = max(
+            1,
+            int(self.get_parameter('traffic_light_stop_bbox_width_px').value),
         )
-        self.stop_line_min_aspect_ratio = max(
-            1.0, float(self.get_parameter('stop_line_min_aspect_ratio').value)
-        )
-        self.stop_line_confirm_frames = max(
-            1, int(self.get_parameter('stop_line_confirm_frames').value)
+        self.traffic_light_stop_bbox_height_px = max(
+            1,
+            int(self.get_parameter('traffic_light_stop_bbox_height_px').value),
         )
 
         qos = QoSProfile(
@@ -287,14 +227,14 @@ class MissionLaneMainNode(Node):
             Image, HIGH_IMAGE_TOPIC, self.high_image_callback, qos
         )
         self.create_subscription(
-            Int16,
+            Int16MultiArray,
             TRAFFIC_LIGHT_STATE_TOPIC,
             self.traffic_light_state_callback,
             10,
         )
         self.create_subscription(LaserScan, self.scan_topic, self.scan_callback, qos)
         self.create_subscription(
-            Int16, LANE_OFFSET_TOPIC, self.lane_offset_callback, 10
+            Int64MultiArray, LANE_CYCLE_TOPIC, self.lane_offset_callback, 10
         )
         self.create_subscription(
             Int16,
@@ -303,12 +243,8 @@ class MissionLaneMainNode(Node):
             10,
         )
 
-        self.high_image = None
         self.traffic_light_state = TRAFFIC_LIGHT_NO_LIGHT
-        self.stop_line_search_active = False
-        self.stop_line_confirm_count = 0
-        self.stop_line_detected = False
-        self.stop_line_bbox = None
+        self.traffic_light_bbox_size = (0, 0)
         self.red_stop_active = False
         self.green_straight_active = False
         self.green_straight_deadline_ns = None
@@ -324,6 +260,9 @@ class MissionLaneMainNode(Node):
         self.latest_scan = None
         self.pending_lane_change_target = None
         self.lane_change_counts = {(1, 2): 0, (2, 1): 0}
+        self.cycle_duration_sum_sec = 0.0
+        self.cycle_duration_count = 0
+        self.cycle_log_window_start_ns = None
         # lane_offset 노드가 어느 순서로 시작해도 현재 모드를 받을 수 있도록
         # 주기적으로 lane_info를 발행한다.
         self.create_timer(0.2, self.publish_lane_info)
@@ -333,8 +272,11 @@ class MissionLaneMainNode(Node):
         self.get_logger().info(
             f'Subscribing {HIGH_IMAGE_TOPIC}, {TRAFFIC_LIGHT_STATE_TOPIC}, '
             f'{self.scan_topic}, '
-            f'{LANE_OFFSET_TOPIC}; publishing {LANE_INFO_TOPIC}, '
-            f'{MOTOR_CONTROL_TOPIC}; starting in {self.driving_mode}'
+            f'{LANE_CYCLE_TOPIC}; publishing {LANE_INFO_TOPIC}, '
+            f'{MOTOR_CONTROL_TOPIC}; starting in {self.driving_mode}; '
+            f'red stop bbox threshold='
+            f'{self.traffic_light_stop_bbox_width_px}x'
+            f'{self.traffic_light_stop_bbox_height_px}px'
         )
 
     @property
@@ -342,7 +284,13 @@ class MissionLaneMainNode(Node):
         return f'{self.lane_number}lane'
 
     def traffic_light_state_callback(self, msg):
-        state = int(msg.data)
+        if len(msg.data) < 3:
+            self.get_logger().warn(
+                f'Ignoring malformed traffic light message: {list(msg.data)}',
+                throttle_duration_sec=2.0,
+            )
+            return
+        state = int(msg.data[0])
         if state not in (
             TRAFFIC_LIGHT_NO_LIGHT,
             TRAFFIC_LIGHT_RED,
@@ -354,60 +302,47 @@ class MissionLaneMainNode(Node):
             )
             return
         self.traffic_light_state = state
+        self.traffic_light_bbox_size = (
+            max(0, int(msg.data[1])),
+            max(0, int(msg.data[2])),
+        )
+        bbox_width, bbox_height = self.traffic_light_bbox_size
+        stop_bbox_reached = (
+            bbox_width >= self.traffic_light_stop_bbox_width_px
+            and bbox_height >= self.traffic_light_stop_bbox_height_px
+        )
 
-        # 빨강이 확인되면 즉시 멈추지 않고 high 카메라 정지선 탐색을 latch한다.
+        # 정지선 검출 대신 low 카메라의 red_light bbox 크기로 정지한다.
         if (
             state == TRAFFIC_LIGHT_RED
-            and not self.stop_line_search_active
+            and stop_bbox_reached
             and not self.red_stop_active
         ):
-            self.stop_line_search_active = True
-            self.stop_line_confirm_count = 0
-            self.stop_line_detected = False
-            self.stop_line_bbox = None
+            self.red_stop_active = True
             self.reset_lane_change_delay()
             self.cancel_green_straight_mode()
+            self.publish_motor_command(0, 0)
             self.get_logger().info(
-                f'YOLO red_light: searching stop line while '
-                f'continuing {self.driving_mode}'
+                f'YOLO red_light bbox={bbox_width}x{bbox_height}px reached '
+                f'{self.traffic_light_stop_bbox_width_px}x'
+                f'{self.traffic_light_stop_bbox_height_px}px: STOP'
             )
 
-        # 정지선에서 멈춘 뒤 green_light가 오면 기존 3초 직진 출발을 수행한다.
+        # bbox 기준으로 멈춘 뒤 green_light가 오면 기존 3초 직진 출발을 수행한다.
         if state == TRAFFIC_LIGHT_GREEN and self.red_stop_active:
             self.red_stop_active = False
             self.get_logger().info('YOLO green_light after red: GO')
             self.start_green_straight_mode()
 
     def high_image_callback(self, msg):
-        """Find a thick horizontal stop line only after red is confirmed."""
-        self.high_image = msg
-        if not self.stop_line_search_active:
+        """Display mission state on the high camera when debugging is enabled."""
+        if not self.debug_view:
             return
 
         frame = self.to_bgr(msg)
         if frame is None:
             return
-
-        stop_line_mask, self.stop_line_bbox = self.detect_stop_line(frame)
-        self.stop_line_detected = self.stop_line_bbox is not None
-        if self.stop_line_detected:
-            self.stop_line_confirm_count += 1
-        else:
-            self.stop_line_confirm_count = 0
-
-        if self.stop_line_confirm_count >= self.stop_line_confirm_frames:
-            self.stop_line_search_active = False
-            self.red_stop_active = True
-            self.reset_lane_change_delay()
-            self.publish_motor_command(0, 0)
-            x, y, width, height = self.stop_line_bbox
-            self.get_logger().info(
-                f'Stop line confirmed from {HIGH_IMAGE_TOPIC}: STOP '
-                f'(x={x}, y={y}, w={width}, h={height})'
-            )
-
-        if self.debug_view:
-            self.show_stop_line_debug(frame, stop_line_mask)
+        self.show_traffic_debug(frame)
 
     def scan_callback(self, msg):
         """Use the current lane's side sector to detect an overtaken object."""
@@ -450,7 +385,7 @@ class MissionLaneMainNode(Node):
 
     def update_lane_change(self, close, _clear):
         """Latch the first CLOSE observation and change lanes one second later."""
-        if self.stop_line_search_active or self.red_stop_active:
+        if self.red_stop_active:
             self.reset_lane_change_delay()
             return False
 
@@ -486,7 +421,7 @@ class MissionLaneMainNode(Node):
     def update_lane_change_timer(self):
         if self.lane_change_deadline_ns is None:
             return False
-        if self.stop_line_search_active or self.red_stop_active:
+        if self.red_stop_active:
             self.reset_lane_change_delay()
             return False
         if self.get_clock().now().nanoseconds < self.lane_change_deadline_ns:
@@ -547,12 +482,18 @@ class MissionLaneMainNode(Node):
         )
 
     def lane_offset_callback(self, msg):
-        offset = int(msg.data)
+        if len(msg.data) < 2:
+            self.get_logger().warn(
+                f'Ignoring malformed mission lane cycle: {list(msg.data)}',
+                throttle_duration_sec=2.0,
+            )
+            return
+        offset = int(msg.data[0])
+        cycle_start_ns = int(msg.data[1])
         self.last_lane_offset = offset
         if self.red_stop_active:
             self.publish_motor_command(0, 0)
-            return
-        if self.green_straight_active:
+        elif self.green_straight_active:
             if self.green_straight_deadline_ns is None:
                 self.green_straight_deadline_ns = (
                     self.get_clock().now().nanoseconds
@@ -563,9 +504,35 @@ class MissionLaneMainNode(Node):
                     f'for {self.green_straight_duration_sec:.1f} seconds'
                 )
             self.publish_motor_command(0, self.base_speed)
+        else:
+            self.publish_lane_offset_command(offset)
+
+        self.record_cycle_duration(cycle_start_ns)
+
+    def record_cycle_duration(self, cycle_start_ns):
+        """Log one-second averages from camera callback to motor publication."""
+        now_ns = self.get_clock().now().nanoseconds
+        if cycle_start_ns <= 0 or cycle_start_ns > now_ns:
             return
 
-        self.publish_lane_offset_command(offset)
+        duration_sec = (now_ns - cycle_start_ns) / 1_000_000_000.0
+        self.cycle_duration_sum_sec += duration_sec
+        self.cycle_duration_count += 1
+        if self.cycle_log_window_start_ns is None:
+            self.cycle_log_window_start_ns = now_ns
+            return
+        if now_ns - self.cycle_log_window_start_ns < 1_000_000_000:
+            return
+
+        average_sec = self.cycle_duration_sum_sec / self.cycle_duration_count
+        self.get_logger().info(
+            f'Mission lane cycle average: {average_sec:.4f} s '
+            f'(camera callback -> motor command, '
+            f'n={self.cycle_duration_count})'
+        )
+        self.cycle_duration_sum_sec = 0.0
+        self.cycle_duration_count = 0
+        self.cycle_log_window_start_ns = now_ns
 
     def start_green_straight_mode(self):
         """초록 출발 후 새 차선 입력을 기다리며 조향 0으로 직진한다."""
@@ -603,101 +570,40 @@ class MissionLaneMainNode(Node):
         command.data = [int(steer), int(speed)]
         self.motor_pub.publish(command)
 
-    def detect_stop_line(self, frame):
-        """Return the white mask and widest thick horizontal line bbox."""
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(
-            hsv,
-            (0, 0, self.stop_line_white_value_min),
-            (179, self.stop_line_white_saturation_max, 255),
-        )
-
-        height, width = mask.shape
-        y_min = int(round(height * self.stop_line_roi_y_min_ratio))
-        y_max = int(round(height * self.stop_line_roi_y_max_ratio))
-        x_min = int(round(width * self.stop_line_roi_x_min_ratio))
-        x_max = int(round(width * self.stop_line_roi_x_max_ratio))
-        mask[:y_min, :] = 0
-        mask[y_max:, :] = 0
-        mask[:, :x_min] = 0
-        mask[:, x_max:] = 0
-
-        # 작은 잡음을 지우고 가로 방향의 짧은 끊김만 연결한다.
-        mask = cv2.morphologyEx(
-            mask,
-            cv2.MORPH_OPEN,
-            cv2.getStructuringElement(cv2.MORPH_RECT, (5, 3)),
-        )
-        mask = cv2.morphologyEx(
-            mask,
-            cv2.MORPH_CLOSE,
-            cv2.getStructuringElement(cv2.MORPH_RECT, (15, 3)),
-        )
-
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(
-            mask, connectivity=8
-        )
-        min_width = int(round(width * self.stop_line_min_width_ratio))
-        best_label = None
-        best_bbox = None
-        best_width = 0
-        for label in range(1, count):
-            x = int(stats[label, cv2.CC_STAT_LEFT])
-            y = int(stats[label, cv2.CC_STAT_TOP])
-            component_width = int(stats[label, cv2.CC_STAT_WIDTH])
-            component_height = int(stats[label, cv2.CC_STAT_HEIGHT])
-            aspect_ratio = component_width / max(1, component_height)
-            if component_width < min_width:
-                continue
-            if component_height < self.stop_line_min_height_px:
-                continue
-            if aspect_ratio < self.stop_line_min_aspect_ratio:
-                continue
-            if component_width > best_width:
-                best_label = label
-                best_width = component_width
-                best_bbox = (x, y, component_width, component_height)
-
-        filtered = np.zeros_like(mask)
-        if best_label is not None:
-            filtered[labels == best_label] = 255
-        return filtered, best_bbox
-
-    def show_stop_line_debug(self, frame, stop_line_mask):
-        """Show the high-camera stop-line ROI and accepted candidate."""
+    def show_traffic_debug(self, frame):
+        """Show the bbox-based traffic-light stopping state."""
         debug = frame.copy()
-        height, width = frame.shape[:2]
-        top_left = (
-            int(round(width * self.stop_line_roi_x_min_ratio)),
-            int(round(height * self.stop_line_roi_y_min_ratio)),
+        _, width = frame.shape[:2]
+        traffic_text, traffic_color = self.format_traffic_light_debug()
+        bbox_width, bbox_height = self.traffic_light_bbox_size
+        bbox_ready = (
+            bbox_width >= self.traffic_light_stop_bbox_width_px
+            and bbox_height >= self.traffic_light_stop_bbox_height_px
         )
-        bottom_right = (
-            int(round(width * self.stop_line_roi_x_max_ratio)),
-            int(round(height * self.stop_line_roi_y_max_ratio)),
-        )
-        cv2.rectangle(debug, top_left, bottom_right, (0, 255, 255), 2)
-        debug[stop_line_mask > 0] = (255, 0, 255)
-        if self.stop_line_bbox is not None:
-            x, y, component_width, component_height = self.stop_line_bbox
-            cv2.rectangle(
-                debug,
-                (x, y),
-                (x + component_width, y + component_height),
-                (0, 0, 255),
-                3,
-            )
+        cv2.rectangle(debug, (0, 0), (width - 1, 72), (0, 0, 0), -1)
         cv2.putText(
             debug,
-            f'STOP LINE {self.stop_line_confirm_count}/'
-            f'{self.stop_line_confirm_frames}',
+            traffic_text,
             (10, 30),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.8,
+            0.7,
+            traffic_color,
+            2,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            debug,
+            f'BBOX STOP: {"STOPPED" if self.red_stop_active else "READY" if bbox_ready else "WAIT"} '
+            f'(threshold={self.traffic_light_stop_bbox_width_px}x'
+            f'{self.traffic_light_stop_bbox_height_px}px)',
+            (10, 62),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
             (0, 255, 255),
             2,
             cv2.LINE_AA,
         )
-        cv2.imshow(self.stop_line_debug_window_name, debug)
+        cv2.imshow(self.traffic_debug_window_name, debug)
         cv2.waitKey(1)
 
     def publish_lane_info(self):
@@ -709,6 +615,21 @@ class MissionLaneMainNode(Node):
         if self.lidar_sector_min_distance is None:
             return '--'
         return f'{self.lidar_sector_min_distance:.2f}m'
+
+    def format_traffic_light_debug(self):
+        labels = {
+            TRAFFIC_LIGHT_RED: ('RED', (0, 0, 255)),
+            TRAFFIC_LIGHT_GREEN: ('GREEN', (0, 255, 0)),
+            TRAFFIC_LIGHT_NO_LIGHT: ('NO LIGHT', (180, 180, 180)),
+        }
+        label, color = labels.get(
+            self.traffic_light_state, ('UNKNOWN', (0, 165, 255))
+        )
+        bbox_width, bbox_height = self.traffic_light_bbox_size
+        return (
+            f'YOLO LIGHT: {label}  bbox={bbox_width}x{bbox_height}px (low cam)',
+            color,
+        )
 
     def show_lidar_debug(self, msg):
         """Draw all scan points and overlay only the active overtake sector."""
@@ -789,19 +710,33 @@ class MissionLaneMainNode(Node):
             image, (center, center), (center, 28), (0, 255, 0), 2, tipLength=0.1
         )
 
+        traffic_text, traffic_color = self.format_traffic_light_debug()
         lines = [
-            f'{self.driving_mode}: {angle_min_deg:+.0f}..{angle_max_deg:+.0f} deg',
-            f'min={self.format_lidar_distance()}  state={self.lidar_sector_state}',
+            (traffic_text, traffic_color),
+            (
+                f'{self.driving_mode}: '
+                f'{angle_min_deg:+.0f}..{angle_max_deg:+.0f} deg',
+                (230, 230, 230),
+            ),
+            (
+                f'min={self.format_lidar_distance()}  '
+                f'state={self.lidar_sector_state}',
+                (230, 230, 230),
+            ),
             (
                 f'CLOSE <= {self.lidar_overtake_max_distance_m:.2f}m  '
-                f'CLEAR > {self.lidar_overtake_clear_distance_m:.2f}m'
+                f'CLEAR > {self.lidar_overtake_clear_distance_m:.2f}m',
+                (230, 230, 230),
             ),
-            'REAR 0 | RIGHT +90 | FRONT +/-180 | LEFT -90',
+            (
+                'REAR 0 | RIGHT +90 | FRONT +/-180 | LEFT -90',
+                (230, 230, 230),
+            ),
         ]
-        for index, text in enumerate(lines):
+        for index, (text, color) in enumerate(lines):
             cv2.putText(
                 image, text, (14, 24 + index * 22),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.52, (230, 230, 230), 1,
+                cv2.FONT_HERSHEY_SIMPLEX, 0.52, color, 1,
                 cv2.LINE_AA,
             )
         cv2.imshow(self.lidar_debug_window_name, image)
